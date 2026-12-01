@@ -309,20 +309,20 @@ export function rerenderMessage(m: Message, force = false) {
 }
 
 el.messages.addEventListener("click", async (ev) => {
-  const t = ev.target as HTMLElement;
-  if (t.closest("[data-open-settings]")) return openSettings();
-  if (t.closest("[data-pick-ws]")) return chooseWorkspace();
-  if (t.closest("[data-ssh]")) return openSshDialog();
-  if (t.closest("[data-edit-project]")) return openProjectDialog(findProject(opts().projectId));
-  if (t.closest("[data-init-agents]")) {
+  const target = ev.target as HTMLElement;
+  if (target.closest("[data-open-settings]")) return openSettings();
+  if (target.closest("[data-pick-ws]")) return chooseWorkspace();
+  if (target.closest("[data-ssh]")) return openSshDialog();
+  if (target.closest("[data-edit-project]")) return openProjectDialog(findProject(opts().projectId));
+  if (target.closest("[data-init-agents]")) {
     el.input.value = INIT_AGENTS_PROMPT();
     autoGrow(el.input);
     return el.input.focus();
   }
-  const wsItem = t.closest<HTMLElement>("[data-ws]");
+  const wsItem = target.closest<HTMLElement>("[data-ws]");
   if (wsItem) return selectWorkspace(wsItem.dataset.ws!);
 
-  const approve = t.closest<HTMLElement>("[data-approve]");
+  const approve = target.closest<HTMLElement>("[data-approve]");
   if (approve) {
     const id = approve.closest<HTMLElement>("[data-tc]")?.dataset.tc;
     const resolve = id && state.approvals.get(id);
@@ -330,7 +330,7 @@ el.messages.addEventListener("click", async (ev) => {
     return;
   }
 
-  const saveBtn = t.closest<HTMLElement>("[data-save-image]");
+  const saveBtn = target.closest<HTMLElement>("[data-save-image]");
   if (saveBtn && state.current) {
     const m = state.current.messages.find((x) => x.id === saveBtn.closest<HTMLElement>(".msg")?.dataset.id);
     const src = m?.generated?.[Number(saveBtn.dataset.saveImage)];
@@ -342,21 +342,21 @@ el.messages.addEventListener("click", async (ev) => {
     }
     return;
   }
-  const zoomImg = t.closest<HTMLImageElement>(".gen-image img, .msg-attachments img");
+  const zoomImg = target.closest<HTMLImageElement>(".gen-image img, .msg-attachments img");
   if (zoomImg && state.current) {
     const m = state.current.messages.find((x) => x.id === zoomImg.closest<HTMLElement>(".msg")?.dataset.id);
     const transform = isVenice() ? (op: Parameters<typeof runTransform>[0], src: string, prompt?: string) => runTransform(op, src, prompt) : undefined;
     return openLightbox(zoomImg.src, m ? imageName(m) : "image", { transform });
   }
 
-  const codeBtn = t.closest<HTMLElement>(".copy-code");
+  const codeBtn = target.closest<HTMLElement>(".copy-code");
   if (codeBtn) {
     const code = codeBtn.closest(".code-block")?.querySelector("code")?.textContent ?? "";
     return copy(code, codeBtn);
   }
 
-  const actBtn = t.closest<HTMLElement>("[data-act]");
-  const msgEl = t.closest<HTMLElement>(".msg");
+  const actBtn = target.closest<HTMLElement>("[data-act]");
+  const msgEl = target.closest<HTMLElement>(".msg");
   if (!actBtn || !msgEl || !state.current) return;
   const msg = state.current.messages.find((m) => m.id === msgEl.dataset.id);
   if (!msg) return;

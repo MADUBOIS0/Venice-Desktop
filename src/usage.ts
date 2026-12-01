@@ -40,11 +40,11 @@ export function addUsage(into: Usage, u: Usage) {
 export function cost(model: string, u: Usage, settings: Settings, perRequest = true): number | null {
   const p = priceFor(model, settings);
   if (!p) return null;
-  const t = perRequest && p.extended && u.promptTokens > p.extended.threshold ? p.extended : p;
+  const rate = perRequest && p.extended && u.promptTokens > p.extended.threshold ? p.extended : p;
   const cached = Math.min(u.cachedTokens ?? 0, u.promptTokens);
   const written = Math.min(u.cacheWriteTokens ?? 0, u.promptTokens - cached);
   const fresh = u.promptTokens - cached - written;
-  return (fresh * t.input + cached * (t.cacheInput ?? t.input) + written * (t.cacheWrite ?? t.input) + u.completionTokens * t.output) / 1e6;
+  return (fresh * rate.input + cached * (rate.cacheInput ?? rate.input) + written * (rate.cacheWrite ?? rate.input) + u.completionTokens * rate.output) / 1e6;
 }
 
 /** Consommation cumulée d'une conversation (toutes les requêtes facturées). */

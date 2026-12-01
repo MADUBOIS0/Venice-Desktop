@@ -28,13 +28,13 @@ function render() {
 
 /** Remplace la commande « /nom » par le texte du modèle. */
 function apply(i: number) {
-  const t = matches[i];
-  if (!t) return;
-  el.input.value = t.text;
+  const tpl = matches[i];
+  if (!tpl) return;
+  el.input.value = tpl.text;
   close();
   autoGrow(el.input);
   el.input.focus();
-  el.input.setSelectionRange(t.text.length, t.text.length);
+  el.input.setSelectionRange(tpl.text.length, tpl.text.length);
 }
 
 function update() {

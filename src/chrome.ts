@@ -233,9 +233,9 @@ function renderMediaOpts(kind: "video" | "music" | undefined) {
 }
 
 el.mediaOpts.addEventListener("change", (e) => {
-  const t = e.target as HTMLSelectElement;
-  const key = t.dataset.opt as "duration" | "aspect" | "resolution" | undefined;
-  if (key) state.mediaOpts[key] = t.value;
+  const sel = e.target as HTMLSelectElement;
+  const key = sel.dataset.opt as "duration" | "aspect" | "resolution" | undefined;
+  if (key) state.mediaOpts[key] = sel.value;
 });
 el.mediaOpts.addEventListener("click", (e) => {
   const key = (e.target as HTMLElement).closest<HTMLElement>("[data-opt-toggle]")?.dataset.optToggle as "audio" | "instrumental" | undefined;
@@ -370,14 +370,14 @@ el.wsPicker.addEventListener("click", (e) => {
   toggleWsMenu();
 });
 el.wsMenu.addEventListener("click", (e) => {
-  const t = e.target as HTMLElement;
-  const ws = t.closest<HTMLElement>("[data-ws]")?.dataset.ws;
+  const target = e.target as HTMLElement;
+  const ws = target.closest<HTMLElement>("[data-ws]")?.dataset.ws;
   if (ws) return selectWorkspace(ws);
-  if (t.closest("[data-pick-ws]")) {
+  if (target.closest("[data-pick-ws]")) {
     toggleWsMenu(false);
     return chooseWorkspace();
   }
-  if (t.closest("[data-ssh]")) {
+  if (target.closest("[data-ssh]")) {
     toggleWsMenu(false);
     return openSshDialog();
   }

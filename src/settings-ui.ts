@@ -111,19 +111,19 @@ function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault
           .join("")
       : `<p class="muted small">${escapeHtml(opts.empty)}</p>`;
   };
-  const row = (t: EventTarget | null) => Number((t as HTMLElement).closest<HTMLElement>(".prompt-row")?.dataset.i);
+  const row = (el2: EventTarget | null) => Number((el2 as HTMLElement).closest<HTMLElement>(".prompt-row")?.dataset.i);
   box.addEventListener("input", (e) => {
-    const t = e.target as HTMLInputElement | HTMLTextAreaElement;
-    const p = items[row(t)];
+    const inp = e.target as HTMLInputElement | HTMLTextAreaElement;
+    const p = items[row(inp)];
     if (!p) return;
-    if (t.dataset.f === "name") p.name = t.value;
-    else if (t.dataset.f === "text") p.text = t.value;
+    if (inp.dataset.f === "name") p.name = inp.value;
+    else if (inp.dataset.f === "text") p.text = inp.value;
   });
   box.addEventListener("change", (e) => {
-    const t = e.target as HTMLInputElement;
-    if (t.dataset.f !== "default") return;
-    const p = items[row(t)];
-    def = t.checked && p ? p.id : "";
+    const chk = e.target as HTMLInputElement;
+    if (chk.dataset.f !== "default") return;
+    const p = items[row(chk)];
+    def = chk.checked && p ? p.id : "";
     render();
   });
   box.addEventListener("click", (e) => {
@@ -230,7 +230,7 @@ export async function refreshKeyStatus() {
 
 function showTab(tab: string) {
   document.querySelectorAll<HTMLElement>(".settings-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  document.querySelectorAll<HTMLElement>("#settings .tab").forEach((t) => (t.hidden = t.dataset.tab !== tab));
+  document.querySelectorAll<HTMLElement>("#settings .tab").forEach((tabEl) => (tabEl.hidden = tabEl.dataset.tab !== tab));
   if (tab === "usage") renderPlanTab();
 }
 document.querySelector(".settings-tabs")!.addEventListener("click", (e) => {
@@ -327,10 +327,10 @@ function renderClonedVoices() {
 }
 
 s.clonedVoices.addEventListener("click", (e) => {
-  const t = e.target as HTMLElement;
+  const target = e.target as HTMLElement;
   const voices = state.settings.clonedVoices ?? [];
-  const use = t.dataset.useVoice;
-  const rm = t.dataset.rmVoice;
+  const use = target.dataset.useVoice;
+  const rm = target.dataset.rmVoice;
   if (use !== undefined) {
     const v = voices[Number(use)];
     s.ttsVoice.value = v.id;

@@ -261,21 +261,21 @@ export function initGitUi(d: Deps) {
   $("#git-refresh").addEventListener("click", () => refreshGit(false));
 
   panel().addEventListener("click", async (e) => {
-    const t = e.target as HTMLElement;
+    const target = e.target as HTMLElement;
     const ws = deps.workspace();
     if (!ws) return;
-    const syncBtn = t.closest<HTMLElement>("[data-git-sync]");
+    const syncBtn = target.closest<HTMLElement>("[data-git-sync]");
     if (syncBtn) {
       const action = syncBtn.dataset.gitSync as "push" | "pull" | "fetch";
       const label = { push: t("pushLabel"), pull: t("pullLabel"), fetch: t("fetchLabel") }[action];
       return op(label, () => api.gitSync(ws, action), `${label} ${t("doneWord")}`);
     }
-    const act = t.closest<HTMLElement>("[data-git]")?.dataset.git;
-    const row = t.closest<HTMLElement>(".git-file");
+    const act = target.closest<HTMLElement>("[data-git]")?.dataset.git;
+    const row = target.closest<HTMLElement>(".git-file");
     const path = row?.dataset.path;
     switch (act) {
       case "init":
-        return op("Initialisation", () => api.gitInit(ws), "Dépôt initialisé");
+        return op(t("initWord"), () => api.gitInit(ws), t("repoInitialized"));
       case "stage":
         return path && op(t("staging"), () => api.gitStage(ws, [path]));
       case "unstage":
@@ -288,7 +288,7 @@ export function initGitUi(d: Deps) {
         $("#git-diff").hidden = true;
         return;
       case "discard": {
-        const btn = t.closest<HTMLElement>("[data-git]")!;
+        const btn = target.closest<HTMLElement>("[data-git]")!;
         if (!btn.classList.contains("confirm")) {
           btn.classList.add("confirm");
           btn.title = t("discardAgain");
@@ -299,7 +299,7 @@ export function initGitUi(d: Deps) {
         return path && op(t("discarding"), () => api.gitDiscard(ws, isUntracked ? [] : [path], isUntracked ? [path] : []), t("changesDiscarded"));
       }
     }
-    if (row && path && !t.closest("button")) {
+    if (row && path && !target.closest("button")) {
       return showDiff(path, row.dataset.staged === "true", row.dataset.untracked === "true");
     }
   });
