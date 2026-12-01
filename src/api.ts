@@ -262,6 +262,26 @@ export interface Message {
   media?: { id: string; kind: "video" | "audio"; mime: string; size: number };
   /** Réponse d'un second modèle, affichée à côté (comparaison). */
   compare?: { model: string; content: string; reasoning?: string; usage?: Usage; error?: string };
+  /** Tâche à laquelle ce message appartient (sous-ensemble du fil, exécution parallèle). */
+  taskId?: string;
+}
+
+/** Statut d'une tâche (sous-ensemble d'une conversation, exécuté en parallèle). */
+export type TaskStatus = "running" | "waiting" | "done" | "stopped" | "error";
+
+/** Une tâche = un sous-ensemble contigu du fil d'une conversation, lancé comme un agent. */
+export interface Task {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  createdAt: number;
+  updatedAt: number;
+  /** Premier message de la conversation appartenant à cette tâche (contexte partagé = ce qui précède). */
+  fromIndex: number;
+  /** Bilan produit à la fin (synthèse consultable par les autres tâches). */
+  summary?: string;
+  /** Réservé : délégation (un agent lance des sous-agents). */
+  parentTaskId?: string;
 }
 
 export interface Compaction {
@@ -324,6 +344,8 @@ export interface Conversation {
   /** Consommation hors messages (compactions), par modèle. */
   extraUsage?: Record<string, Usage>;
   projectId?: string;
+  /** Tâches (sous-ensembles du fil) exécutées en parallèle. */
+  tasks?: Task[];
 }
 
 export interface ConversationSummary {
