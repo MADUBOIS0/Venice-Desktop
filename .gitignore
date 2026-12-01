@@ -4,6 +4,8 @@ src-tauri/target/
 src-tauri/gen/
 # Cible de compilation isolée (validation en conteneur)
 src-tauri/target-docker/
+# Installateurs téléchargés pour test local
+release-test/
 *.log
 .DS_Store
 e2e/artifacts/
