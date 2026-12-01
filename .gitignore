@@ -2,6 +2,8 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+# Cible de compilation isolée (validation en conteneur)
+src-tauri/target-docker/
 *.log
 .DS_Store
 e2e/artifacts/
