@@ -2,6 +2,7 @@
 import { api, type Character } from "./api";
 import { escapeHtml } from "./markdown";
 import { $, errMsg } from "./state";
+import { t } from "./i18n";
 
 const dlg = $<HTMLDialogElement>("#char-dialog");
 const search = $<HTMLInputElement>("#char-search");
@@ -14,7 +15,7 @@ let seq = 0;
 
 async function load() {
   const mine = ++seq;
-  list.innerHTML = '<p class="muted small">Chargement…</p>';
+  list.innerHTML = `<p class="muted small">${t("charLoading")}</p>`;
   try {
     const found = await api.listCharacters(search.value);
     if (mine !== seq) return;
@@ -23,13 +24,13 @@ async function load() {
       ? results
           .map(
             (c, i) => `<button type="button" class="char-item" data-i="${i}">
-              <strong>${escapeHtml(c.name)}${c.adult ? ' <span class="badge">adulte</span>' : ""}</strong>
+              <strong>${escapeHtml(c.name)}${c.adult ? ` <span class="badge">${t("adult")}</span>` : ""}</strong>
               <small>${escapeHtml(c.description)}</small>
               ${c.tags.length ? `<span class="char-tags">${c.tags.map((t) => `#${escapeHtml(t)}`).join(" ")}</span>` : ""}
             </button>`,
           )
           .join("")
-      : '<p class="muted small">Aucun personnage trouvé.</p>';
+      : `<p class="muted small">${t("noCharacterFound")}</p>`;
   } catch (e) {
     if (mine === seq) list.innerHTML = `<p class="small error">${escapeHtml(errMsg(e))}</p>`;
   }

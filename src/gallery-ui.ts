@@ -4,6 +4,7 @@ import { escapeHtml } from "./markdown";
 import { $, errMsg } from "./state";
 import { openLightbox } from "./lightbox";
 import { openConversation } from "./sidebar";
+import { t } from "./i18n";
 
 const dlg = $<HTMLDialogElement>("#gallery");
 const grid = $("#gallery-grid");
@@ -24,7 +25,7 @@ function render() {
           </button>`,
         )
         .join("")
-    : `<p class="muted small">${items.length ? "Aucune image ne correspond." : "Aucune image générée pour l'instant (bouton « Image » de la zone de saisie)."}</p>`;
+    : `<p class="muted small">${items.length ? t("noImageMatch") : t("noImageYet")}</p>`;
 }
 
 search.addEventListener("input", render);

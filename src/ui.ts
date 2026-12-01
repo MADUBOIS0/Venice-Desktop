@@ -3,6 +3,7 @@ import { api, type ModelInfo, type Settings } from "./api";
 import { escapeHtml } from "./markdown";
 import { modelPricing } from "./usage";
 import { defaultModelFor, el, errMsg, state } from "./state";
+import { locale, t } from "./i18n";
 
 // ---------------------------------------------------------------- utilitaires
 
@@ -24,7 +25,7 @@ export async function copy(text: string, btn?: HTMLElement) {
   await navigator.clipboard.writeText(text);
   if (btn) {
     const old = btn.innerHTML;
-    btn.textContent = "Copié";
+    btn.textContent = t("copied");
     setTimeout(() => (btn.innerHTML = old), 1200);
   }
 }
@@ -90,30 +91,30 @@ export function autoModel(kind: "chat" | "code" | "image" | "edit" | "video" | "
 export function modelLabel(m: ModelInfo): string {
   const tags = [
     m.e2ee ? "🔐 E2EE" : "",
-    m.privacy === "anonymized" ? "◐ anonymisé" : "",
-    m.vision ? "vision" : "",
-    m.reasoning ? "raisonnement" : "",
-    m.uncensored ? "non censuré" : "",
-    m.beta ? "bêta" : "",
+    m.privacy === "anonymized" ? t("anonymizedTag") : "",
+    m.vision ? t("visionTag") : "",
+    m.reasoning ? t("reasoningTag") : "",
+    m.uncensored ? t("uncensoredTag") : "",
+    m.beta ? t("betaTag") : "",
   ].filter(Boolean);
   return `${m.name || m.id}${tags.length ? ` · ${tags.join(" · ")}` : ""}`;
 }
 
 export function modelTitle(m: ModelInfo | undefined): string {
-  if (!m) return "Modèle";
+  if (!m) return t("model");
   const lines = [
     `${m.name || m.id} (${m.id})`,
     m.privacy === "private"
-      ? "🔒 Privé : exécuté par Venice, aucune conservation des requêtes"
+      ? t("privateModelDesc")
       : m.privacy === "anonymized"
-        ? "◐ Anonymisé : modèle d'un fournisseur tiers, requêtes transmises sans votre identité"
+        ? t("anonymizedModelDesc")
         : "",
-    m.e2ee ? "🔐 Chiffré de bout en bout : seule l'enclave (TEE attestée) peut lire vos messages ; sans outils ni recherche web" : "",
-    m.maxContextLength ? `Contexte : ${m.maxContextLength.toLocaleString("fr-FR")} tokens` : "",
-    m.price ? `Tarif : ${m.price[0]} $ / ${m.price[1]} $ par million de tokens (entrée / sortie)` : "",
-    m.pricing?.cacheInput != null ? `Entrée lue en cache : ${m.pricing.cacheInput} $ par million de tokens` : "",
-    m.pricing?.extended ? `Au-delà de ${m.pricing.extended.threshold.toLocaleString("fr-FR")} tokens d'entrée : ${m.pricing.extended.input} $ / ${m.pricing.extended.output} $` : "",
-    m.imagePrice ? `Tarif : ${m.imagePrice} $ par image` : "",
+    m.e2ee ? t("e2eeModelDesc") : "",
+    m.maxContextLength ? `${t("contextLabel")} ${m.maxContextLength.toLocaleString(locale())} ${t("tokensWord")}` : "",
+    m.price ? `${t("rateLabel")} ${m.price[0]} $ / ${m.price[1]} $ ${t("perMillionTokens")}` : "",
+    m.pricing?.cacheInput != null ? `${t("cacheInputLabel")} ${m.pricing.cacheInput} $ ${t("perMillionTokens")}` : "",
+    m.pricing?.extended ? `${t("beyondLabel")} ${m.pricing.extended.threshold.toLocaleString(locale())} ${t("inputTokensShort")} : ${m.pricing.extended.input} $ / ${m.pricing.extended.output} $` : "",
+    m.imagePrice ? `${t("rateLabel")} ${m.imagePrice} $ ${t("perImage")}` : "",
     m.description ?? "",
   ];
   return lines.filter(Boolean).join("\n");
@@ -152,7 +153,7 @@ export function fillModelSelect(select: HTMLSelectElement, value: string, { auto
       options.unshift(`<option value="${escapeHtml(extra)}">${escapeHtml(known ? modelLabel(known) : extra)}</option>`);
     }
   }
-  if (auto) options.unshift('<option value="">Automatique (modèle recommandé par Venice)</option>');
+  if (auto) options.unshift(`<option value="">${t("automaticModel")}</option>`);
   select.innerHTML = options.join("");
   select.value = value;
   select.title = modelTitle(source.find((m) => m.id === select.value));
@@ -191,7 +192,7 @@ export async function loadModels() {
       if (p) modelPricing.set(m.id, p);
     }
   } else {
-    toast(`Liste des modèles indisponible : ${errMsg(text.reason)}`, true);
+    toast(`${t("modelsUnavailable")} ${errMsg(text.reason)}`, true);
   }
   if (image.status === "fulfilled") state.imageModels = image.value;
   if (edit.status === "fulfilled") state.editModels = edit.value;

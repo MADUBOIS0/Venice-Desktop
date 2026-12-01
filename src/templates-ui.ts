@@ -2,6 +2,7 @@
 import { escapeHtml } from "./markdown";
 import { el, state } from "./state";
 import { autoGrow } from "./ui";
+import { t } from "./i18n";
 
 let matches: { name: string; text: string }[] = [];
 let active = 0;
@@ -15,7 +16,7 @@ function close() {
 
 function render() {
   el.slashMenu.innerHTML =
-    `<div class="group">Modèles de messages</div>` +
+    `<div class="group">${t("messageTemplates")}</div>` +
     matches
       .map(
         (t, i) => `<button type="button" class="ws-menu-item${i === active ? " current" : ""}" data-i="${i}">

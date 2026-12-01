@@ -101,9 +101,16 @@ pub struct Settings {
     pub embedding_model: String,
     /// Raccourci global qui affiche la fenêtre (vide = aucun), ex. « CommandOrControl+Shift+Space ».
     pub global_shortcut: String,
+    /// Langue de l'interface : « fr » ou « en ».
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Version du format des réglages, pour les migrations (absent = 0).
     #[serde(default)]
     pub settings_version: u32,
+}
+
+fn default_language() -> String {
+    "fr".into()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -200,6 +207,7 @@ impl Default for Settings {
             semantic_search: false,
             embedding_model: String::new(),
             global_shortcut: "CommandOrControl+Shift+Space".into(),
+            language: "fr".into(),
             settings_version: SETTINGS_VERSION,
         }
     }

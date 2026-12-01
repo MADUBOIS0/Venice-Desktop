@@ -8,6 +8,7 @@ import { fillTopModelSelect, icons, toast } from "./ui";
 import { renderChrome, setOpt } from "./chrome";
 import { renderConversation } from "./thread";
 import { stop } from "./run";
+import { locale, t } from "./i18n";
 
 // ---------------------------------------------------------------- barre latérale
 
@@ -16,16 +17,16 @@ function dayBucket(ts: number): string {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const diff = (today.getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / 86400000;
-  if (diff <= 0) return "Aujourd'hui";
-  if (diff === 1) return "Hier";
-  if (diff < 7) return "7 derniers jours";
-  if (diff < 30) return "30 derniers jours";
-  return d.toLocaleDateString("fr-FR", { month: "long", year: "numeric" });
+  if (diff <= 0) return t("today");
+  if (diff === 1) return t("yesterday");
+  if (diff < 7) return t("last7days");
+  if (diff < 30) return t("last30days");
+  return d.toLocaleDateString(locale(), { month: "long", year: "numeric" });
 }
 
 export function renderSidebar() {
   document.querySelectorAll<HTMLElement>(".mode-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
-  el.newChatLabel.textContent = state.mode === "code" ? "Nouvelle session de code" : "Nouvelle conversation";
+  el.newChatLabel.textContent = state.mode === "code" ? t("newCodeSession") : t("newConversation");
   renderProjectBar();
   const q = el.search.value.trim().toLowerCase();
   const pf = state.projectFilter;
@@ -53,12 +54,12 @@ export function renderSidebar() {
     html += `<div class="conv${active}" data-id="${c.id}">
       <span class="conv-text"><span class="conv-title">${escapeHtml(c.title)}</span>${sub}</span>
       <span class="conv-actions">
-        <button class="icon-btn sm" data-act="rename" title="Renommer">${icons.edit}</button>
-        <button class="icon-btn sm" data-act="delete" title="Supprimer">${icons.trash}</button>
+        <button class="icon-btn sm" data-act="rename" title="${t("rename")}">${icons.edit}</button>
+        <button class="icon-btn sm" data-act="delete" title="${t("deleteWord")}">${icons.trash}</button>
       </span>
     </div>`;
   }
-  const empty = q ? (hits ? "Aucun résultat" : "Recherche…") : pf ? "Aucune conversation dans ce projet" : state.mode === "code" ? "Aucune session de code" : "Aucune conversation";
+  const empty = q ? (hits ? t("noResults") : t("searching")) : pf ? t("noConversationsProject") : state.mode === "code" ? t("noCodeSessions") : t("noConversations");
   el.convList.innerHTML = html || `<p class="empty-list">${empty}</p>`;
 }
 
@@ -70,7 +71,7 @@ export const projectOptions = (none: string) =>
 
 function renderProjectBar() {
   if (state.projectFilter && !findProject(state.projectFilter)) state.projectFilter = "";
-  el.projectSelect.innerHTML = projectOptions("Toutes les conversations") + '<option value="__new">＋ Nouveau projet…</option>';
+  el.projectSelect.innerHTML = projectOptions(t("allConversations")) + `<option value="__new">${t("newProjectOption")}</option>`;
   el.projectSelect.value = state.projectFilter;
   el.projectSelect.classList.toggle("on", !!state.projectFilter);
   el.projectEdit.hidden = !state.projectFilter;
@@ -112,12 +113,12 @@ export function onProjectChange(saved: Project | null, deletedId?: string) {
       state.draft.projectId = saved.id;
       if (state.mode === "code") state.draft.workspace = projectWorkspace(saved.id) ?? state.draft.workspace;
     }
-    toast(`Projet « ${saved.name} » enregistré`);
+    toast(t("projectSaved", { name: saved.name }));
   }
   if (deletedId) {
     if (state.projectFilter === deletedId) state.projectFilter = "";
     if (state.draft.projectId === deletedId) state.draft.projectId = undefined;
-    toast("Projet supprimé");
+    toast(t("projectDeleted"));
   }
   renderSidebar();
   if (state.current) renderChrome();
@@ -177,7 +178,7 @@ el.convList.addEventListener("click", async (ev) => {
     const btn = target.closest<HTMLElement>("[data-act]")!;
     if (!btn.classList.contains("confirm")) {
       btn.classList.add("confirm");
-      btn.title = "Cliquer à nouveau pour confirmer";
+      btn.title = t("clickAgainToConfirm");
       setTimeout(() => btn.classList.remove("confirm"), 3000);
       return;
     }
@@ -222,7 +223,7 @@ el.convList.addEventListener("click", async (ev) => {
 
 export async function openConversation(id: string) {
   if (state.busy) {
-    toast("Arrêtez la génération en cours avant de changer de conversation.", true);
+    toast(t("stopBeforeSwitch"), true);
     return;
   }
   try {
@@ -244,7 +245,7 @@ export async function openConversation(id: string) {
 
 export function newChat() {
   if (state.busy) {
-    toast("Arrêtez la génération en cours d'abord.", true);
+    toast(t("stopBeforeNew"), true);
     return;
   }
   // Le mode Image est conservé d'une conversation à l'autre.

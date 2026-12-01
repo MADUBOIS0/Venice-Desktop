@@ -1,5 +1,6 @@
 // Comptage des tokens, estimation des coûts et du contexte.
 import type { ApiMessage, Conversation, Pricing, Settings, StreamEvent, Usage, UsageLog } from "./api";
+import { currentLang, t } from "./i18n";
 
 /** Tarifs publiés par l'API (liste des modèles), $ par million de tokens. */
 export const modelPricing = new Map<string, Pricing>();
@@ -82,18 +83,27 @@ export function contextTokens(conv: Conversation, apiMessages: () => ApiMessage[
   return { tokens: estimateTokens(apiMessages()), exact: false };
 }
 
-export const fmtTokens = (n: number) =>
-  n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(".", ",")} M` : n >= 1000 ? `${(n / 1000).toFixed(n >= 1e5 ? 0 : 1).replace(".", ",")} k` : String(n);
+export const fmtTokens = (n: number) => {
+  const sep = currentLang() === "fr" ? "," : ".";
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(".", sep)} M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 1e5 ? 0 : 1).replace(".", sep)} k`;
+  return String(n);
+};
 
-export const fmtCost = (c: number | null) =>
-  c === null ? "coût inconnu" : c < 0.01 ? "< 0,01 $" : `≈ ${c.toFixed(c < 1 ? 3 : 2).replace(".", ",")} $`;
+export const fmtCost = (c: number | null) => {
+  if (c === null) return t("costUnknown");
+  if (c < 0.01) return currentLang() === "fr" ? "< 0,01 $" : "< $0.01";
+  const s = c.toFixed(c < 1 ? 3 : 2).replace(".", currentLang() === "fr" ? "," : ".");
+  return `≈ ${s} $`;
+};
 
 export function fmtDuration(ms: number): string {
   const s = Math.floor(ms / 1000);
+  const fr = currentLang() === "fr";
   if (s < 60) return `${s} s`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m} min ${String(s % 60).padStart(2, "0")} s`;
-  return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
+  if (m < 60) return fr ? `${m} min ${String(s % 60).padStart(2, "0")} s` : `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  return fr ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
 }
 
 export const today = () => {

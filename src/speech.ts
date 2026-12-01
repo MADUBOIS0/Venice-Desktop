@@ -1,5 +1,6 @@
 // Lecture à voix haute des réponses (synthèse vocale de Venice), par morceaux de phrases.
 import { api } from "./api";
+import { t } from "./i18n";
 
 /** Limite de l'API (4096 caractères), avec une marge. */
 const MAX_CHUNK = 3500;
@@ -7,7 +8,7 @@ const MAX_CHUNK = 3500;
 /** Texte lisible : sans blocs de code, balises Markdown ni URL. */
 export function speakableText(md: string): string {
   return md
-    .replace(/```[\s\S]*?```/g, " (bloc de code) ")
+    .replace(/```[\s\S]*?```/g, ` (${t("codeBlockWord")}) `)
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")

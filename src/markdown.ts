@@ -1,6 +1,7 @@
 import { Marked, type Tokens } from "marked";
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
+import { t } from "./i18n";
 
 const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -20,7 +21,7 @@ const marked = new Marked({
         html = escapeHtml(text);
       }
       return `<div class="code-block"><div class="code-head"><span>${escapeHtml(language || "code")}</span>` +
-        `<button type="button" class="copy-code">Copier</button></div>` +
+        `<button type="button" class="copy-code">${t("copy")}</button></div>` +
         `<pre><code class="hljs">${html}</code></pre></div>`;
     },
   },

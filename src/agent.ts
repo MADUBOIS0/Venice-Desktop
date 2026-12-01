@@ -2,9 +2,9 @@
 // politique d'approbation et rendu des cartes d'outils.
 import type { ApiMessage, Conversation, InstructionFile, PermissionMode, Project, Risk, Settings, ToolCallRec } from "./api";
 import { escapeHtml } from "./markdown";
+import { locale, t } from "./i18n";
 
-const today = () =>
-  new Date().toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+const today = () => new Date().toLocaleDateString(locale(), { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 
 export interface Platform {
   os: string;
@@ -31,14 +31,13 @@ How to work:
 - If the user refuses an action, stop and ask how to proceed instead of trying a workaround.
 - Work autonomously until the task is fully done. Never end your turn by announcing what you are about to do ("I will now…", "Je vais…"): call the tool directly in the same turn. Only end your turn when the task is complete or when you genuinely need the user's input.
 - Be concise. When finished, summarize what you changed and how you verified it.
-- Always answer in the user's language (French by default).`;
+- Always answer in the user's language (English by default).`;
 }
 
 const WEB_PROMPT = (native: boolean) =>
   (native
-    ? `La recherche web est activée : les résultats pertinents te sont fournis automatiquement. Tu disposes aussi de l'outil fetch_url pour lire une page en détail. `
-    : `Tu disposes des outils web_search (recherche sur le web) et fetch_url (lecture d'une page). Utilise-les pour toute information récente, chiffrée ou dont tu n'es pas sûr. `) +
-  `Cite tes sources. Date du jour : ${today()}.`;
+    ? t("webPromptNative")
+    : t("webPromptTools")) + ` ${t("webPromptCite")} ${t("webPromptDate")} ${today()}.`;
 
 const SYSTEM_ACCESS_PROMPT = `System access is enabled for this session: list_files, read_file, search_files, write_file and edit_file also accept ABSOLUTE paths outside the project root (e.g. /etc/fail2ban/jail.local), on the same machine as the project. The user approves every change outside the project.
 - Read a system file before changing it and keep the existing format and comments.
@@ -67,11 +66,11 @@ export function instructionsPrompt(files: InstructionFile[]): string {
  * pour les gros projets). À défaut, les fichiers sont joints en entier.
  */
 export function projectPrompt(p: Project, files?: string): string {
-  const parts = [`Cette conversation fait partie du projet « ${p.name} ».`];
-  if (p.instructions.trim()) parts.push(`Consignes du projet :\n${p.instructions.trim()}`);
+  const parts = [t("projectPromptIntro", { name: p.name })];
+  if (p.instructions.trim()) parts.push(`${t("projectPromptInstructions")}\n${p.instructions.trim()}`);
   if (p.files.length) {
     parts.push(
-      "Fichiers de référence du projet (base de connaissances : appuie-toi dessus et cite le nom du fichier quand tu t'en sers) :\n\n" +
+      `${t("projectPromptFiles")}\n\n` +
         (files ?? p.files.map((f) => `<fichier nom="${f.name}">\n${f.text}\n</fichier>`).join("\n\n")),
     );
   }
@@ -100,27 +99,20 @@ export function systemPrompt(conv: Conversation, settings: Settings, platform: P
   return parts.join("\n\n");
 }
 
-export const INIT_AGENTS_PROMPT =
-  "Analyse ce projet (structure, langages, outils de build, tests, conventions) puis crée à la racine un fichier AGENTS.md concis destiné aux agents de code : " +
-  "présentation en quelques lignes, commandes pour installer, compiler, lancer les tests et le linter, conventions de code et d'architecture à respecter, pièges connus. " +
-  "N'invente rien : uniquement ce que tu as vérifié dans le dépôt.";
+export const INIT_AGENTS_PROMPT = () => t("initAgentsPrompt");
 
 /** Au-delà de ces derniers tours d'outils, les anciens résultats sont tronqués dans les requêtes. */
 const KEEP_FULL_TOOL_TURNS = 8;
 const OLD_RESULT_CHARS = 1500;
 
-export const COMPACT_PROMPT =
-  "Le contexte de cette conversation devient trop long. Rédige un résumé complet qui permettra de reprendre le travail sans l'historique : " +
-  "objectif de l'utilisateur et contraintes exprimées, décisions prises, fichiers lus et modifiés (chemins exacts) avec la nature des changements, " +
-  "commandes lancées et leurs résultats importants, état actuel, problèmes en suspens et prochaines étapes. " +
-  "Sois factuel et précis, en Markdown, sans appeler d'outil.";
+export const COMPACT_PROMPT = () => t("compactPrompt");
 
 export function toApiMessages(conv: Conversation, system: string): ApiMessage[] {
   const out: ApiMessage[] = [];
   if (system) out.push({ role: "system", content: system });
   const start = conv.compaction ? Math.min(conv.compaction.upto, conv.messages.length) : 0;
   let pendingSummary = conv.compaction
-    ? `[Contexte compacté : résumé de la conversation précédente]\n\n${conv.compaction.summary}`
+    ? `[${t("compactedContextLabel")}]\n\n${conv.compaction.summary}`
     : "";
   const msgs = conv.messages.slice(start);
   // Indice du premier tour d'outils dont les résultats restent complets.
@@ -128,7 +120,7 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
   const keepFrom = toolTurns.length > KEEP_FULL_TOOL_TURNS ? toolTurns[toolTurns.length - KEEP_FULL_TOOL_TURNS] : 0;
   if (pendingSummary && msgs[0]?.role !== "user") {
     // Compaction en cours de tâche : le résumé tient lieu de dernière consigne.
-    out.push({ role: "user", content: `${pendingSummary}\n\nReprends la tâche en cours là où tu t'es arrêté.` });
+    out.push({ role: "user", content: `${pendingSummary}\n\n${t("resumeTask")}` });
     pendingSummary = "";
   }
   for (const [idx, m] of msgs.entries()) {
@@ -235,19 +227,19 @@ export function toolTitle(tc: ToolCallRec): { icon: string; html: string } {
   const a = parse(tc.arguments);
   switch (tc.name) {
     case "web_search":
-      return { icon: ICONS.search, html: `Recherche web ${code(str(a.query))}` };
+      return { icon: ICONS.search, html: `${t("webSearchTool")} ${code(str(a.query))}` };
     case "fetch_url":
-      return { icon: ICONS.globe, html: `Lecture de ${code(str(a.url))}` };
+      return { icon: ICONS.globe, html: `${t("readPage")} ${code(str(a.url))}` };
     case "list_files":
-      return { icon: ICONS.folder, html: `Liste des fichiers ${code(str(a.path) || ".")}` };
+      return { icon: ICONS.folder, html: `${t("listFiles")} ${code(str(a.path) || ".")}` };
     case "read_file":
-      return { icon: ICONS.file, html: `Lecture ${code(str(a.path))}` };
+      return { icon: ICONS.file, html: `${t("readFile")} ${code(str(a.path))}` };
     case "search_files":
-      return { icon: ICONS.search, html: `Recherche ${code(str(a.pattern))}${a.glob ? ` dans ${code(str(a.glob))}` : ""}` };
+      return { icon: ICONS.search, html: `${t("searchFiles")} ${code(str(a.pattern))}${a.glob ? ` ${t("inGlob")} ${code(str(a.glob))}` : ""}` };
     case "write_file":
-      return { icon: ICONS.edit, html: `Écriture ${code(str(a.path))}` };
+      return { icon: ICONS.edit, html: `${t("writeFile")} ${code(str(a.path))}` };
     case "edit_file":
-      return { icon: ICONS.edit, html: `Modification ${code(str(a.path))}` };
+      return { icon: ICONS.edit, html: `${t("editFile")} ${code(str(a.path))}` };
     case "run_command":
       return { icon: ICONS.term, html: code(`$ ${str(a.command)}`, 200) };
     default: {
@@ -265,14 +257,14 @@ export function diffHtml(diff: string): string {
   return `<pre class="diff">${lines.join("\n")}</pre>`;
 }
 
-const STATUS_LABEL: Record<ToolCallRec["status"], string> = {
+const STATUS_LABEL = (): Record<ToolCallRec["status"], string> => ({
   queued: "",
-  pending: "En attente d'approbation",
-  running: "En cours…",
+  pending: t("awaitingApproval"),
+  running: t("runningWord"),
   done: "",
-  error: "Erreur",
-  denied: "Refusé",
-};
+  error: t("errorWord"),
+  denied: t("deniedWord"),
+});
 
 export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   const { icon, html } = toolTitle(tc);
@@ -280,34 +272,34 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   const showArgs = tc.name.startsWith("mcp_") || !["read_file", "list_files", "run_command"].includes(tc.name);
   const argsBlock =
     showArgs && Object.keys(args).length && tc.name !== "write_file" && tc.name !== "edit_file"
-      ? `<div class="tool-label">Arguments</div><pre>${escapeHtml(JSON.stringify(args, null, 2))}</pre>`
+      ? `<div class="tool-label">${t("argsWord")}</div><pre>${escapeHtml(JSON.stringify(args, null, 2))}</pre>`
       : "";
-  const result = tc.result ? `<div class="tool-label">Résultat</div><pre>${escapeHtml(tc.result.length > 20000 ? tc.result.slice(0, 20000) + "\n…" : tc.result)}</pre>` : "";
-  const details = argsBlock || result ? `<details${tc.status === "error" ? " open" : ""}><summary>Détails</summary>${argsBlock}${result}</details>` : "";
+  const result = tc.result ? `<div class="tool-label">${t("resultWord")}</div><pre>${escapeHtml(tc.result.length > 20000 ? tc.result.slice(0, 20000) + "\n…" : tc.result)}</pre>` : "";
+  const details = argsBlock || result ? `<details${tc.status === "error" ? " open" : ""}><summary>${t("detailsWord")}</summary>${argsBlock}${result}</details>` : "";
   const diff = tc.diff ? diffHtml(tc.diff) : "";
   let approval = "";
   if (tc.status === "pending") {
     const always =
       risk === "mcp"
-        ? `<button class="btn-ghost sm" data-approve="always">Toujours autoriser cet outil</button>`
+        ? `<button class="btn-ghost sm" data-approve="always">${t("alwaysAllowTool")}</button>`
         : risk === "write" && !tc.outside
-          ? `<button class="btn-ghost sm" data-approve="always">Accepter toutes les modifications</button>`
+          ? `<button class="btn-ghost sm" data-approve="always">${t("acceptAllEdits")}</button>`
           : "";
     const question = tc.outside
-      ? `${risk === "write" ? "Modifier" : "Lire"} <strong>hors du projet</strong> : ${code(tc.outside, 200)} ?`
-      : risk === "exec" ? "Exécuter cette commande ?" : risk === "write" ? "Appliquer cette modification ?" : "Autoriser cet appel ?";
+      ? `${risk === "write" ? t("modifyWord") : t("readWord")} <strong>${t("outsideProject")}</strong> : ${code(tc.outside, 200)} ?`
+      : risk === "exec" ? t("approveExec") : risk === "write" ? t("approveWrite") : t("approveCall");
     approval = `<div class="tool-approve${tc.outside ? " outside" : ""}">
       <span>${question}</span>
       <span class="row">
-        <button class="btn-ghost sm danger" data-approve="deny">Refuser</button>
+        <button class="btn-ghost sm danger" data-approve="deny">${t("refuse")}</button>
         ${always}
-        <button class="btn-primary sm" data-approve="allow">Autoriser</button>
+        <button class="btn-primary sm" data-approve="allow">${t("allow")}</button>
       </span>
     </div>`;
   }
   const spinner = tc.status === "running" ? '<span class="spinner"></span>' : "";
   return `<div class="tool ${tc.status}" data-tc="${escapeHtml(tc.id)}">
-    <div class="tool-head">${icon}<span class="tool-title">${html}</span>${tc.outside ? '<span class="badge-outside" title="Fichier en dehors du dossier de projet (accès système)">hors projet</span>' : ""}${spinner}<span class="tool-status">${STATUS_LABEL[tc.status]}</span></div>
+    <div class="tool-head">${icon}<span class="tool-title">${html}</span>${tc.outside ? `<span class="badge-outside" title="${t("outsideProjectBadge")}">${t("outsideProject")}</span>` : ""}${spinner}<span class="tool-status">${STATUS_LABEL()[tc.status]}</span></div>
     ${diff}${details}${approval}
   </div>`;
 }

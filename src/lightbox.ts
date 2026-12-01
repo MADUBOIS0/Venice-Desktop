@@ -2,6 +2,7 @@
 // (agrandissement, détourage, modification par une consigne).
 import { api } from "./api";
 import { $, errMsg } from "./state";
+import { t } from "./i18n";
 
 const dlg = $<HTMLDialogElement>("#lightbox");
 const stage = $("#lb-stage");
@@ -104,14 +105,14 @@ async function run(op: Parameters<Transform>[0], prompt?: string) {
   if (!transform || busy) return;
   busy = true;
   dlg.classList.add("busy");
-  status.textContent = op === "edit" ? "Modification en cours…" : op === "background" ? "Détourage en cours…" : "Agrandissement en cours…";
+  status.textContent = op === "edit" ? t("editInProgress") : op === "background" ? t("detourInProgress") : t("upscaleInProgress");
   try {
     const result = await transform(op, img.src, prompt);
     if (result) {
       img.src = result;
-      status.textContent = "Terminé : résultat ajouté à la conversation";
+      status.textContent = t("doneAddedToConv");
     } else {
-      status.textContent = "Échec (voir la conversation)";
+      status.textContent = t("failedSeeConversation");
     }
   } finally {
     busy = false;
@@ -156,7 +157,7 @@ dlg.addEventListener("click", async (e) => {
     case "save":
       if (!saveName) return;
       try {
-        if (await api.saveImage(img.src, saveName)) toast("Image enregistrée");
+        if (await api.saveImage(img.src, saveName)) toast(t("imageSaved"));
       } catch (err) {
         toast(errMsg(err), true);
       }

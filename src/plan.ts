@@ -3,6 +3,7 @@ import { api, type PlanUsage, type UsageAnalytics } from "./api";
 import { escapeHtml } from "./markdown";
 import { $, errMsg, state } from "./state";
 import { isVenice } from "./ui";
+import { locale, t } from "./i18n";
 
 /** Actualisation automatique au plus toutes les 10 minutes (après un échange ou au démarrage). */
 const REFRESH_MS = 10 * 60 * 1000;
@@ -15,7 +16,7 @@ let inflight: Promise<PlanUsage | null> | null = null;
 
 const chip = $<HTMLButtonElement>("#plan-chip");
 
-const fmt = (n: number, digits = 2) => n.toLocaleString("fr-FR", { minimumFractionDigits: 0, maximumFractionDigits: digits });
+const fmt = (n: number, digits = 2) => n.toLocaleString(locale(), { minimumFractionDigits: 0, maximumFractionDigits: digits });
 const usd = (n: number) => `${fmt(n)} $`;
 const pct = (used: number, total: number) => Math.min(100, Math.max(0, Math.round((used / total) * 100)));
 
@@ -72,24 +73,24 @@ function gauges(p: PlanUsage): Gauge[] {
     const alloc = p.diemAllocation;
     out.push(
       alloc
-        ? { label: "DIEM du jour", used: pct(alloc - p.diem, alloc), detail: `${fmt(alloc - p.diem)} utilisés sur ${fmt(alloc)}${reset ? ` · réinitialisation dans ${reset}` : ""}` }
-        : { label: "DIEM du jour", detail: `${fmt(p.diem)} restants${reset ? ` · réinitialisation dans ${reset}` : ""}` },
+        ? { label: t("diemOfDay"), used: pct(alloc - p.diem, alloc), detail: `${fmt(alloc - p.diem)} ${t("usedOf")} ${fmt(alloc)}${reset ? ` · ${t("resetIn")} ${reset}` : ""}` }
+        : { label: t("diemOfDay"), detail: `${fmt(p.diem)} ${t("remaining")}${reset ? ` · ${t("resetIn")} ${reset}` : ""}` },
     );
   }
   const period = p.bundledPeriod;
   if (period?.granted) {
     out.push({
-      label: "Crédits du forfait",
+      label: t("planCredits"),
       used: pct(period.used, period.granted),
-      detail: `${usd(period.used)} utilisés sur ${usd(period.granted)} depuis le ${day(period.since)} · ${usd(p.bundled ?? Math.max(0, period.granted - period.used))} restants`,
+      detail: `${usd(period.used)} ${t("usedOf")} ${usd(period.granted)} ${t("usedSince")} ${day(period.since)} · ${usd(p.bundled ?? Math.max(0, period.granted - period.used))} ${t("remaining")}`,
     });
   } else if (p.bundled) {
     out.push({
-      label: "Crédits du forfait",
-      detail: `${usd(p.bundled)} restants${period ? ` · ${usd(period.used)} utilisés depuis le ${day(period.since)}` : ""}`,
+      label: t("planCredits"),
+      detail: `${usd(p.bundled)} ${t("remaining")}${period ? ` · ${usd(period.used)} ${t("usedSince")} ${day(period.since)}` : ""}`,
     });
   }
-  if (p.usd != null && (p.usd !== 0 || !out.length)) out.push({ label: "Solde", detail: usd(p.usd) });
+  if (p.usd != null && (p.usd !== 0 || !out.length)) out.push({ label: t("balance"), detail: usd(p.usd) });
   return out;
 }
 
@@ -107,8 +108,8 @@ export function renderPlanChip() {
   const blocked = plan.accessPermitted === false;
   chip.classList.toggle("blocked", blocked);
   const short = g.used != null ? `${g.used} %` : g.detail.split(" · ")[0];
-  chip.innerHTML = `<span class="plan-chip-line"><span>${escapeHtml(g.label)}</span><strong>${escapeHtml(blocked ? "bloqué" : short)}</strong></span>${bar(g.used)}`;
-  chip.title = [...gauges(plan).map((x) => `${x.label} : ${x.detail}`), blocked ? "La clé ne peut plus consommer (solde ou limite atteint)." : ""].filter(Boolean).join("\n");
+  chip.innerHTML = `<span class="plan-chip-line"><span>${escapeHtml(g.label)}</span><strong>${escapeHtml(blocked ? t("blockedWord") : short)}</strong></span>${bar(g.used)}`;
+  chip.title = [...gauges(plan).map((x) => `${x.label} : ${x.detail}`), blocked ? t("keyBlocked") : ""].filter(Boolean).join("\n");
 }
 
 /** Détail du forfait (Réglages → Utilisation). */
@@ -117,13 +118,13 @@ export async function renderPlanPanel(force = false) {
   const status = $("#plan-status");
   if (!isVenice()) {
     box.innerHTML = "";
-    status.textContent = "Suivi du forfait disponible uniquement avec l'API Venice.";
+    status.textContent = t("planOnlyVenice");
     return;
   }
-  status.textContent = "Lecture du forfait…";
+  status.textContent = t("readingPlan");
   const p = await refreshPlan(force);
   if (!p) {
-    status.textContent = "Forfait indisponible (clé API absente ou serveur injoignable).";
+    status.textContent = t("planUnavailable");
     box.innerHTML = "";
     return;
   }
@@ -132,18 +133,18 @@ export async function renderPlanPanel(force = false) {
   );
   const limits = p.rateLimits[state.selectedModel] ?? [];
   const info = [
-    p.tier ? `Palier API : ${p.tier}` : "",
-    limits.length ? `Limites de ${state.selectedModel} : ${limits.map((l) => `${fmt(l.amount, 0)} ${l.type}`).join(" · ")}` : "",
-    p.keyExpiration ? `Clé valable jusqu'au ${day(p.keyExpiration)}` : "",
+    p.tier ? `${t("apiTier")} ${p.tier}` : "",
+    limits.length ? `${t("limitsOf")} ${state.selectedModel} : ${limits.map((l) => `${fmt(l.amount, 0)} ${l.type}`).join(" · ")}` : "",
+    p.keyExpiration ? `${t("keyValidUntil")} ${day(p.keyExpiration)}` : "",
   ].filter(Boolean);
   box.innerHTML = rows.join("") + (info.length ? `<p class="muted small">${info.map(escapeHtml).join("<br>")}</p>` : "");
   status.className = p.accessPermitted === false || p.adminError ? "small error" : "muted small";
   status.textContent =
     p.accessPermitted === false
-      ? "Cette clé ne peut plus consommer : solde épuisé ou limite de la clé atteinte."
+      ? t("keyCantConsume")
       : p.adminError
-        ? `Clé ADMIN : ${p.adminError}`
-        : `Actualisé à ${new Date(fetchedAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}${p.admin ? "" : " · ajoutez une clé ADMIN pour le pourcentage DIEM et les crédits reçus"}`;
+        ? `${t("adminKeyPrefix")} ${p.adminError}`
+        : `${t("updatedAt")} ${new Date(fetchedAt).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" })}${p.admin ? "" : ` · ${t("addAdminKeyHint")}`}`;
 }
 
 let analyticsSeq = 0;
@@ -153,10 +154,10 @@ export async function renderAnalytics(lookback: string) {
   const seq = ++analyticsSeq;
   const box = $("#analytics");
   if (!plan?.admin) {
-    box.innerHTML = '<p class="muted small">Le relevé facturé nécessite une clé ADMIN (ci-dessus).</p>';
+    box.innerHTML = `<p class="muted small">${t("ledgerNeedsAdmin")}</p>`;
     return;
   }
-  box.innerHTML = '<p class="muted small">Lecture du relevé…</p>';
+  box.innerHTML = `<p class="muted small">${t("readingLedger")}</p>`;
   let a: UsageAnalytics;
   try {
     a = await api.usageAnalytics(lookback);
@@ -181,7 +182,7 @@ export async function renderAnalytics(lookback: string) {
     .map((m) => `<tr><td>${escapeHtml(m.modelName)}</td><td>${fmt(m.totalUnits, 0)} ${escapeHtml(m.unitType)}</td><td>${usd(m.totalUsd)}</td><td>${m.totalDiem ? fmt(m.totalDiem) : "—"}</td></tr>`)
     .join("");
   box.innerHTML = `
-    <p class="small"><strong>${usd(totalUsd)}</strong>${totalDiem ? ` + <strong>${fmt(totalDiem)} DIEM</strong>` : ""} facturés sur ${escapeHtml(a.lookback.replace("d", " jours"))} <span class="muted">(crédits du forfait compris)</span></p>
-    <div class="an-days" aria-label="Consommation par jour">${days}</div>
-    ${models ? `<table class="usage"><thead><tr><th>Modèle</th><th>Volume</th><th>USD</th><th>DIEM</th></tr></thead><tbody>${models}</tbody></table>` : '<p class="muted small">Aucune consommation sur la période.</p>'}`;
+    <p class="small"><strong>${usd(totalUsd)}</strong>${totalDiem ? ` + <strong>${fmt(totalDiem)} DIEM</strong>` : ""} ${t("billedOver")} ${escapeHtml(a.lookback.replace("d", ` ${t("daysWord")}`))} <span class="muted">${t("planCreditsIncluded")}</span></p>
+    <div class="an-days" aria-label="${t("consumptionByDay")}">${days}</div>
+    ${models ? `<table class="usage"><thead><tr><th>${t("modelColumn")}</th><th>${t("volumeColumn")}</th><th>${t("usdColumn")}</th><th>${t("diemColumn")}</th></tr></thead><tbody>${models}</tbody></table>` : `<p class="muted small">${t("noUsagePeriod2")}</p>`}`;
 }

@@ -2,6 +2,7 @@
 import { api, type Project, type ProjectFile } from "./api";
 import { escapeHtml } from "./markdown";
 import { openSshDialog, workspaceLabel } from "./ssh-ui";
+import { locale, t } from "./i18n";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -38,18 +39,18 @@ function renderFiles() {
     ? files
         .map(
           (f, i) => `<div class="p-file"><span>${escapeHtml(f.name)}</span><small>${fmtSize(f.text.length)}</small>
-            <button type="button" class="icon-btn sm" data-rm-file="${i}" title="Retirer">×</button></div>`,
+            <button type="button" class="icon-btn sm" data-rm-file="${i}" title="${t("removeWord")}">×</button></div>`,
         )
         .join("")
-    : '<p class="muted small">Aucun fichier.</p>';
+    : `<p class="muted small">${t("noFiles")}</p>`;
   const chars = $<HTMLTextAreaElement>("#p-instructions").value.length + files.reduce((n, f) => n + f.text.length, 0);
   const over = chars > MAX_CHARS;
   const fileChars = files.reduce((n, f) => n + f.text.length, 0);
   $("#p-size").textContent = over
-    ? `Trop volumineux (max ${MAX_CHARS / 1_000_000} M caractères)`
+    ? `${t("tooLarge")} ${MAX_CHARS / 1_000_000} ${t("millionChars")}`
     : fileChars > FULL_CHARS
-      ? `${fmtSize(fileChars)} : recherche locale, seuls les extraits pertinents sont envoyés (≈ 4 k tokens par message)`
-      : `≈ ${Math.round(chars / 3.5).toLocaleString("fr-FR")} tokens ajoutés à chaque message`;
+      ? `${fmtSize(fileChars)} : ${t("excerptSearch")}`
+      : `≈ ${Math.round(chars / 3.5).toLocaleString(locale())} ${t("tokensAddedPerMessage")}`;
   $("#p-size").classList.toggle("error", over);
 }
 
@@ -63,14 +64,14 @@ const readAsBase64 = (f: Blob) =>
 
 async function readFile(file: File): Promise<ProjectFile> {
   if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
-    if (file.size > MAX_PDF) throw new Error(`trop volumineux (max ${MAX_PDF / 1048576} Mo)`);
+    if (file.size > MAX_PDF) throw new Error(`${t("tooLargeFile")} ${MAX_PDF / 1048576} ${t("mo")}`);
     const { text } = await api.processDocument(await readAsBase64(file));
-    if (!text.trim()) throw new Error("aucun texte extrait");
+    if (!text.trim()) throw new Error(t("noTextExtracted"));
     return { name: file.name, text };
   }
-  if (file.size > MAX_TEXT_FILE) throw new Error(`trop volumineux (max ${MAX_TEXT_FILE / 1048576} Mo)`);
+  if (file.size > MAX_TEXT_FILE) throw new Error(`${t("tooLargeFile")} ${MAX_TEXT_FILE / 1048576} ${t("mo")}`);
   const buf = new Uint8Array(await file.arrayBuffer());
-  if (buf.subarray(0, 8000).includes(0)) throw new Error("format non pris en charge (texte ou PDF uniquement)");
+  if (buf.subarray(0, 8000).includes(0)) throw new Error(t("unsupportedFormat"));
   return { name: file.name, text: new TextDecoder().decode(buf) };
 }
 
@@ -79,7 +80,7 @@ async function addFiles(list: Iterable<File>) {
   btn.disabled = true;
   try {
     for (const file of list) {
-      btn.textContent = `Lecture de ${file.name}…`;
+      btn.textContent = `${t("readingFile")} ${file.name}…`;
       try {
         const f = await readFile(file);
         if (!editing) return;
@@ -92,7 +93,7 @@ async function addFiles(list: Iterable<File>) {
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = "+ Ajouter des fichiers";
+    btn.textContent = t("addFiles");
   }
 }
 
@@ -104,7 +105,7 @@ function renderWorkspace() {
     cur.innerHTML = `${l.remote ? "🖥" : "📁"} <strong>${escapeHtml(l.name)}</strong> <small>${escapeHtml(l.detail)}</small>`;
     cur.title = l.detail;
   } else {
-    cur.textContent = "Aucun : chaque session de code choisit son dossier";
+    cur.textContent = t("noWorkspaceEachSession");
     cur.title = "";
   }
   cur.classList.toggle("muted", !ws);
@@ -125,13 +126,13 @@ export function openProjectDialog(p: Project | null, defaults: Partial<Project> 
   editing = p
     ? structuredClone(p)
     : { id: crypto.randomUUID(), name: "", instructions: "", files: [], createdAt: now, updatedAt: now, ...defaults };
-  $("#project-title").textContent = p ? `Projet « ${p.name} »` : "Nouveau projet";
+  $("#project-title").textContent = p ? `${t("projectDialogTitleNamed")}${p.name} »` : t("projectDialogTitle");
   $<HTMLInputElement>("#p-name").value = editing.name;
   $<HTMLTextAreaElement>("#p-instructions").value = editing.instructions;
   const del = $("#p-delete");
   del.hidden = !p;
   del.classList.remove("confirm");
-  del.textContent = "Supprimer le projet";
+  del.textContent = t("deleteProject");
   $("#project-error").hidden = true;
   renderWorkspace();
   renderFiles();
@@ -195,7 +196,7 @@ export function initProjectsUi(opts: {
     if (!editing) return;
     if (!btn.classList.contains("confirm")) {
       btn.classList.add("confirm");
-      btn.textContent = "Confirmer : les conversations sont conservées, sans projet";
+      btn.textContent = t("confirmKeepConvs");
       return;
     }
     const id = editing.id;

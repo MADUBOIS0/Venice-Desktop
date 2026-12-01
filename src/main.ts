@@ -9,6 +9,7 @@ import { initGitUi, toggleGitPanel } from "./git-ui";
 import { initProjectsUi, loadProjects } from "./projects-ui";
 import { cancelDictation, initDictation, toggleDictation } from "./dictation";
 import { $, el, errMsg, opts, state } from "./state";
+import { applyStaticI18n, setLang, type Lang } from "./i18n";
 import { applyTheme, loadModels, toast } from "./ui";
 import { newChat, onProjectChange, refreshConvs, setMode } from "./sidebar";
 import { openRemoteWorkspace, renderChrome, toggleWsMenu } from "./chrome";
@@ -79,6 +80,13 @@ window.addEventListener("keydown", (e) => {
 
 // ---------------------------------------------------------------- démarrage
 
+/** Applique la langue courante : attributs statiques, locale, et re-rendu des vues dynamiques. */
+export function applyLanguage(lang: Lang) {
+  setLang(lang);
+  document.documentElement.lang = lang;
+  applyStaticI18n(document);
+}
+
 async function init() {
   try {
     state.settings = await api.getSettings();
@@ -86,6 +94,8 @@ async function init() {
     toast(errMsg(e), true);
     return;
   }
+  const lang = (state.settings.language === "en" ? "en" : "fr") as Lang;
+  applyLanguage(lang);
   applyTheme(state.settings.theme);
   state.platform = await api.platform().catch(() => state.platform);
   state.workspaces = await api.listWorkspaces().catch(() => []);

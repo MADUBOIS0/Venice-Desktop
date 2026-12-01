@@ -6,6 +6,7 @@ import { toast } from "./ui";
 import { send } from "./run";
 import { speak, stopSpeaking } from "./speech";
 import { dictationActive } from "./dictation";
+import { t } from "./i18n";
 
 /** Niveau (pic d'amplitude, toutes les 100 ms) au-dessus duquel on considère que l'on parle. */
 const MIN_SPEECH_LEVEL = 0.04;
@@ -21,12 +22,12 @@ function render() {
   el.voiceBtn.classList.toggle("on", active);
   el.voiceBtn.dataset.phase = phase;
   el.voiceBtn.title = !active
-    ? "Conversation vocale : parlez, la réponse est lue à voix haute"
+    ? t("voiceTitle2")
     : phase === "listening"
-      ? "À l'écoute… (cliquer ou Échap pour arrêter)"
+      ? t("listening")
       : phase === "thinking"
-        ? "Réponse en cours…"
-        : "Lecture de la réponse…";
+        ? t("answering")
+        : t("readingAnswer");
 }
 
 /**
@@ -105,10 +106,10 @@ async function loop() {
 
 export function toggleVoice() {
   if (active) return stopVoice();
-  if (dictationActive()) return toast("Terminez d'abord la dictée en cours.", true);
+  if (dictationActive()) return toast(t("finishDictationFirst"), true);
   if (state.mediaMode) return toast("La conversation vocale fonctionne en mode texte.", true);
   active = true;
-  toast("Conversation vocale : parlez, la réponse sera lue. Cliquez à nouveau pour arrêter.");
+  toast(t("voiceStart"));
   loop();
 }
 

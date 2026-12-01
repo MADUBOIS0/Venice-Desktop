@@ -1,202 +1,202 @@
 # Venice Desktop
 
-Client de bureau **léger, open source et sans télémétrie** pour l'API [Venice.ai](https://venice.ai), dans l'esprit de Claude Desktop : chat, **agent de code**, **recherche web**, **images, vidéo et musique**, **voix**, **chiffrement de bout en bout**, **PDF** et **serveurs MCP**. macOS, Windows et Linux.
+A **lightweight, open-source, telemetry-free** desktop client for the [Venice.ai](https://venice.ai) API, in the spirit of Claude Desktop: chat, **code agent**, **web search**, **images, video and music**, **voice**, **end-to-end encryption**, **PDF** and **MCP servers**. macOS, Windows and Linux.
 
-> Projet indépendant, non affilié à Venice.ai. Dérivé de [Mistral Desktop](https://github.com/r0mish/Mistral-Desktop) (même architecture Tauri 2 + Rust).
+> Independent project, not affiliated with Venice.ai. Derived from [Mistral Desktop](https://github.com/r0mish/Mistral-Desktop) (same Tauri 2 + Rust architecture).
 
 ![Chat](docs/screenshot-chat.png)
 
-## Pourquoi Venice
+## Why Venice
 
-Venice exécute une grande partie de ses modèles open-weight (GLM, Qwen, DeepSeek, Llama, Venice Uncensored…) **sans conserver les requêtes**. Le client affiche pour chaque modèle s'il est :
+Venice runs many of its open-weight models (GLM, Qwen, DeepSeek, Llama, Venice Uncensored…) **without retaining requests**. The client shows, for each model, whether it is:
 
-- **privé** : exécuté par Venice, aucune conservation (option par défaut : seuls ces modèles sont proposés) ;
-- **◐ anonymisé** : modèle d'un fournisseur tiers (OpenAI, Anthropic, Google, xAI…), requêtes relayées sans votre identité, mais soumises aux règles de ce fournisseur. Affichables via Réglages → Général → Confidentialité.
+- **private**: run by Venice, no retention (default option: only these models are offered);
+- **◐ anonymized**: a third-party provider's model (OpenAI, Anthropic, Google, xAI…), requests relayed without your identity, but subject to that provider's rules. Can be shown via Settings → General → Privacy.
 
-## Fonctionnalités
+## Features
 
 ### Chat
-- Réponses en **streaming**, arrêt à tout moment (bouton ■ ou `Échap`)
-- Rendu **Markdown** : tableaux, listes, blocs de code colorés avec bouton « Copier »
-- **Raisonnement** des modèles qui le publient (`reasoning_content` ou balises `<think>`) dans un bloc repliable
-- Pièces jointes : **images** (modèles vision), **PDF** et **fichiers texte/code**, par bouton, glisser-déposer ou collage
-- Liste des modèles tirée de l'API : nom, contexte, tarif, vision, raisonnement, « non censuré » ; modèle **Automatique** = celui recommandé par Venice
-- Historique local : **recherche plein texte**, renommage, suppression, regroupement par date ; modifier un message, régénérer une réponse
-- **Plusieurs instructions système** enregistrées (rôle, ton, format…), au choix pour chaque conversation dans le menu du haut, une par défaut pour les nouvelles conversations
-- **Personnages Venice** : « Choisir un personnage… » dans le menu des instructions, recherche dans le catalogue public, le personnage remplace vos instructions pour la conversation
-- **Bibliothèque de messages** : tapez `/` dans la zone de saisie pour insérer un modèle enregistré (Réglages → Général)
-- **Effort de raisonnement** (faible / moyen / élevé) pour les modèles qui le proposent
-- **Versions de messages** : modifier une question ou régénérer une réponse crée une branche ; flèches ‹ 1/3 › pour naviguer entre les versions
-- **Comparaison de deux modèles** : second modèle choisi dans le compositeur, réponses côte à côte, « Garder » celle qui sert de contexte pour la suite
-- Température, tokens max, **export Markdown** (avec les sources)
-- **Lecture à voix haute** des réponses (bouton haut-parleur, Kokoro par défaut, voix française `ff_siwis`)
+- **Streaming** responses, stop at any time (■ button or `Esc`)
+- **Markdown** rendering: tables, lists, syntax-highlighted code blocks with a "Copy" button
+- **Reasoning** from models that publish it (`reasoning_content` or ` thinking` tags) in a collapsible block
+- Attachments: **images** (vision models), **PDF** and **text/code files**, via button, drag-and-drop or paste
+- Model list from the API: name, context, pricing, vision, reasoning, "uncensored"; **Automatic** model = the one recommended by Venice
+- Local history: **full-text search**, rename, delete, grouped by date; edit a message, regenerate a response
+- **Multiple saved system instructions** (role, tone, format…), selectable per conversation from the top menu, one default for new conversations
+- **Venice characters**: "Choose a character…" in the instructions menu, search the public catalog; the character replaces your instructions for the conversation
+- **Message library**: type `/` in the input area to insert a saved template (Settings → General)
+- **Reasoning effort** (low / medium / high) for models that offer it
+- **Message versions**: editing a question or regenerating a response creates a branch; ‹ 1/3 › arrows to navigate versions
+- **Compare two models**: second model chosen in the composer, side-by-side responses, "Keep" the one that serves as context going forward
+- Temperature, max tokens, **Markdown export** (with sources)
+- **Read aloud** of responses (speaker button, Kokoro by default, French voice `ff_siwis`)
 
-### Chiffrement de bout en bout (E2EE)
-Les modèles marqués **🔐 E2EE** tournent dans une enclave matérielle (Intel TDX + GPU NVIDIA) : même Venice ne voit pas vos messages.
-- **Attestation vérifiée localement** avant le premier envoi : quote TDX de type valide, enclave hors mode debug, **votre nonce** et **la clé de l'enclave** liés au quote (REPORTDATA), résultats de vérification de Venice contrôlés
-- Chaque message est **chiffré sur votre machine** pour la clé de l'enclave (ECDH secp256k1, HKDF-SHA256, AES-256-GCM) ; la réponse arrive chiffrée pour une clé éphémère du client et n'est déchiffrée que localement
-- Texte seul : pas d'outils, de recherche web ni d'images (l'enclave ne les relaie pas)
-- Limite : la chaîne de certificats Intel n'est pas revérifiée localement (liaison nonce/clé seulement)
+### End-to-end encryption (E2EE)
+Models marked **🔐 E2EE** run in a hardware enclave (Intel TDX + NVIDIA GPU): even Venice cannot see your messages.
+- **Attestation verified locally** before the first send: valid TDX quote type, enclave out of debug mode, **your nonce** and **the enclave key** bound to the quote (REPORTDATA), Venice's verification results checked
+- Each message is **encrypted on your machine** for the enclave key (ECDH secp256k1, HKDF-SHA256, AES-256-GCM); the response arrives encrypted for an ephemeral client key and is only decrypted locally
+- Text only: no tools, web search or images (the enclave does not relay them)
+- Limitation: the Intel certificate chain is not re-verified locally (nonce/key binding only)
 
-### Génération d'images
-Bouton **Image** dans la zone de saisie (onglet Chat) : vos messages deviennent des descriptions d'images.
+### Image generation
+**Image** button in the input area (Chat tab): your messages become image descriptions.
 
 ![Images](docs/screenshot-image.png)
-- Modèles d'image de Venice (liste de l'API), **format** choisi dans la zone de saisie (1:1, 16:9, 9:16…, ou les formats imposés par le modèle)
-- **1 à 4 variantes** par génération, **graine** affichée et réutilisable pour reproduire une image
-- Prompt négatif, **mode sûr** (floutage du contenu adulte, activé par défaut), filigrane masqué
-- **Visionneuse** au clic sur l'image : zoom à la molette, au clic ou avec `+`/`−`, taille réelle (`1`), déplacement à la souris
-- Depuis la visionneuse : **agrandissement** (×2, ×4), **détourage** (fond transparent), **retouche par consigne** (« remplace le ciel par un coucher de soleil »)
-- **Galerie** de toutes les images générées, avec accès à la conversation d'origine
-- Régénérer, **enregistrer** l'image (boîte « Enregistrer sous » native) ; images stockées dans la conversation, chiffrées comme le reste
+- Venice image models (API list), **aspect ratio** chosen in the input area (1:1, 16:9, 9:16…, or the ratios imposed by the model)
+- **1 to 4 variants** per generation, **seed** displayed and reusable to reproduce an image
+- Negative prompt, **safe mode** (blurring of adult content, on by default), hidden watermark
+- **Viewer** on image click: zoom with wheel, click or `+`/`−`, actual size (`1`), pan with mouse
+- From the viewer: **upscale** (×2, ×4), **background removal** (transparent background), **edit by prompt** ("replace the sky with a sunset")
+- **Gallery** of all generated images, with access to the original conversation
+- Regenerate, **save** the image (native "Save as" dialog); images stored in the conversation, encrypted like the rest
 
-### Vidéo et musique
-Bascules **Vidéo** et **Musique** dans la zone de saisie : durée, format, résolution, son, paroles ou instrumental selon le modèle. Le **coût estimé** est affiché avant l'envoi ; la génération tourne en file d'attente avec suivi de progression, puis le fichier est **récupéré et supprimé chez Venice**, gardé chiffré en local et exportable.
+### Video and music
+**Video** and **Music** toggles in the input area: duration, aspect ratio, resolution, sound, lyrics or instrumental depending on the model. The **estimated cost** is shown before sending; generation runs in a queue with progress tracking, then the file is **retrieved and deleted from Venice**, kept encrypted locally and exportable.
 
-### Voix
-- **Conversation vocale** : mode mains libres, détection de fin de phrase, transcription, réponse lue à voix haute, puis écoute à nouveau
-- **Transcription de fichiers audio et vidéo** joints (horodatage des segments en option)
-- **Clonage de voix** (Réglages → Outils) à partir d'un court extrait, voix utilisable pour la lecture à voix haute
+### Voice
+- **Voice conversation**: hands-free mode, end-of-sentence detection, transcription, response read aloud, then listening again
+- **Transcription of attached audio and video files** (optional segment timestamps)
+- **Voice cloning** (Settings → Tools) from a short sample, usable for read-aloud
 
-### Projets
-Comme dans Claude Desktop : des conversations regroupées qui partagent des **consignes** et des **fichiers de référence** (texte, Markdown, code, CSV, PDF).
-- Sélecteur en haut de la barre latérale : filtre les conversations ; les nouvelles conversations sont rattachées au projet affiché
-- **Dossier de travail** du projet : dossier local ou dossier d'un **serveur SSH**
-- **Gros projets** (au-delà de 60 000 caractères) : recherche locale BM25 par extraits ; seuls les passages pertinents sont envoyés, et le modèle dispose d'un outil `search_project_files`
-- **Recherche sémantique** (option, désactivée par défaut, Réglages → Outils) : trouve les passages qui répondent à la question même sans mot commun, combinée à BM25 par fusion des rangs. Les morceaux des fichiers sont vectorisés une fois par l'API d'embeddings de Venice (`text-embedding-bge-m3`, sans conservation) ; l'index reste **chiffré sur la machine** et seuls les morceaux modifiés sont renvoyés
+### Projects
+Like Claude Desktop: grouped conversations that share **instructions** and **reference files** (text, Markdown, code, CSV, PDF).
+- Selector at the top of the sidebar: filters conversations; new conversations are attached to the displayed project
+- Project **working folder**: local folder or folder on an **SSH server**
+- **Large projects** (beyond 60,000 characters): local BM25 excerpt search; only relevant passages are sent, and the model has a `search_project_files` tool
+- **Semantic search** (optional, off by default, Settings → Tools): finds passages that answer the question even with no common word, combined with BM25 via rank fusion. File chunks are vectorized once by the Venice embeddings API (`text-embedding-bge-m3`, no retention); the index stays **encrypted on the machine** and only modified chunks are re-sent
 
-### Recherche web
-Bascule **Web** dans la zone de saisie. Quatre fournisseurs (Réglages → Outils) :
-- **Venice** (défaut) : recherche intégrée à l'API (`venice_parameters.enable_web_search`), déclenchée automatiquement par le modèle ou à chaque message ; **sources citées** avec renvois numérotés cliquables
-- **Brave via Venice** : outil `web_search` (le modèle formule ses requêtes, peut en lancer plusieurs), **sans conservation des requêtes** (ZDR)
-- **Google via Venice** : idem, requêtes anonymisées
-- **SearXNG** auto-hébergé
+### Web search
+**Web** toggle in the input area. Four providers (Settings → Tools):
+- **Venice** (default): search built into the API (`venice_parameters.enable_web_search`), triggered automatically by the model or on every message; **sources cited** with clickable numbered references
+- **Brave via Venice**: `web_search` tool (the model formulates its queries, can run several), **no request retention** (ZDR)
+- **Google via Venice**: same, anonymized requests
+- **SearXNG** self-hosted
 
-`fetch_url` lit les pages depuis votre machine ; les adresses du réseau local (routeur, NAS, 10.x, 192.168.x…) sont **bloquées** pour éviter qu'une page piégée ne fasse sonder votre LAN au modèle.
+`fetch_url` reads pages from your machine; local network addresses (router, NAS, 10.x, 192.168.x…) are **blocked** to prevent a malicious page from making the model probe your LAN.
 
-### Dictée vocale
-Bouton micro (`Ctrl/⌘+Maj+D`, `Échap` pour annuler) : capture native du micro, transcription par Venice (**Parakeet v3** par défaut, 25 langues européennes ; **Whisper large v3** en option, avec langue et vocabulaire personnalisé). Repli automatique sur Whisper si le modèle choisi est refusé.
-- Le son reste **en mémoire** (WAV mono 16 kHz, jamais écrit sur le disque), 15 min max
-- **Serveur de transcription auto-hébergé** possible (toute API compatible `/v1/audio/transcriptions` : Speaches/faster-whisper, whisper.cpp, vLLM…) ; la clé Venice n'est alors jamais transmise
+### Voice dictation
+Microphone button (`Ctrl/⌘+Shift+D`, `Esc` to cancel): native microphone capture, transcription by Venice (**Parakeet v3** by default, 25 European languages; **Whisper large v3** optional, with custom language and vocabulary). Automatic fallback to Whisper if the chosen model is refused.
+- Audio stays **in memory** (16 kHz mono WAV, never written to disk), 15 min max
+- **Self-hosted transcription server** possible (any `/v1/audio/transcriptions`-compatible API: Speaches/faster-whisper, whisper.cpp, vLLM…); the Venice key is then never transmitted
 
 ### PDF
-Extraction du texte **locale** (rien n'est envoyé pour la conversion). Venice ne proposant pas d'OCR, un PDF scanné est signalé : passez-le dans un OCR local ([ocrmypdf](https://github.com/ocrmypdf/OCRmyPDF)) ou joignez des captures à un modèle vision.
+**Local** text extraction (nothing is sent for conversion). Since Venice offers no OCR, a scanned PDF is flagged: run it through a local OCR ([ocrmypdf](https://github.com/ocrmypdf/OCRmyPDF)) or attach screenshots to a vision model.
 
-### Agent de code (onglet **Code**)
+### Code agent (**Code** tab)
 
 ![Code](docs/screenshot-code.png)
 
-Un agent façon Claude Code travaille dans un dossier de votre machine ou d'un serveur SSH, avec un modèle à appels d'outils (par défaut celui que Venice recommande pour le code) :
-- Outils : `list_files`, `read_file`, `search_files` (regex, respecte `.gitignore`), `edit_file` (remplacement exact), `write_file`, `run_command`, `git_status`, `git_diff`, `git_log`
-- **Diff coloré** avant chaque modification, approbation commande par commande
-- Trois niveaux de permission par session : **Tout demander**, **Modifs auto**, **Autonome** (par défaut, modifiable dans Réglages → Code)
-- **Accès système** (bouton « Système », désactivé par défaut) : fichiers hors du projet en chemin absolu (`/etc/fail2ban/jail.local`…), chaque écriture soumise à approbation avec son diff (sauf en Autonome)
-- Accès **confiné au dossier choisi** (chemins `..`, absolus et liens symboliques vers l'extérieur refusés)
-- **Fichiers de consignes** : `AGENTS.md` (standard ouvert), `VENICE.md` ou `CLAUDE.md` à la racine sont lus automatiquement à chaque tâche, en local comme en SSH. S'il n'y en a pas, l'agent peut le générer
-- **Shell** : bash sous macOS/Linux ; sous Windows, Git Bash s'il est installé, sinon PowerShell 7, sinon 5.1
+A Claude Code-style agent works in a folder on your machine or an SSH server, with a tool-calling model (by default the one Venice recommends for code):
+- Tools: `list_files`, `read_file`, `search_files` (regex, respects `.gitignore`), `edit_file` (exact replacement), `write_file`, `run_command`, `git_status`, `git_diff`, `git_log`
+- **Colored diff** before each change, per-command approval
+- Three permission levels per session: **Ask every time**, **Auto edits**, **Autonomous** (default, adjustable in Settings → Code)
+- **System access** ("System" button, off by default): files outside the project via absolute path (`/etc/fail2ban/jail.local`…), each write submitted for approval with its diff (except in Autonomous)
+- Access **confined to the chosen folder** (`..`, absolute paths and symlinks pointing outside are refused)
+- **Instruction files**: `AGENTS.md` (open standard), `VENICE.md` or `CLAUDE.md` at the root are read automatically on every task, locally and over SSH. If there are none, the agent can generate one
+- **Shell**: bash on macOS/Linux; on Windows, Git Bash if installed, else PowerShell 7, else 5.1
 
-### Serveurs SSH distants
-Onglet **Code** → **Serveur SSH…** : lecture, recherche, édition, commandes et git s'exécutent à distance.
-- **Client OpenSSH du système** : alias, `ProxyJump`, clés et options de `~/.ssh/config` s'appliquent
-- Authentification par **clé/agent**, ou **mot de passe + code 2FA** (TOTP, PAM keyboard-interactive) ; mot de passe facultativement dans le **trousseau du système**, jamais sur disque ni en ligne de commande
-- **Hôte inconnu** : empreintes SHA256 affichées avant toute confiance ; clé d'hôte modifiée signalée
-- Connexions réutilisées (ControlMaster) sous macOS/Linux ; arrêt fiable du groupe de processus distant
+### Remote SSH servers
+**Code** tab → **SSH server…**: reading, search, editing, commands and git run remotely.
+- **System OpenSSH client**: aliases, `ProxyJump`, keys and options from `~/.ssh/config` apply
+- Authentication by **key/agent**, or **password + 2FA code** (TOTP, PAM keyboard-interactive); password optionally in the **system keychain**, never on disk or on the command line
+- **Unknown host**: SHA256 fingerprints shown before any trust; changed host key flagged
+- Reused connections (ControlMaster) on macOS/Linux; reliable termination of the remote process group
 
 ### Git
-Bouton **⎇** (`Ctrl/⌘+G`), en local comme en SSH : branches, fichiers modifiés et diff, indexer/retirer/annuler, **commit** avec message généré par le modèle, fetch/pull (`--ff-only`)/push, historique.
+**⎇** button (`Ctrl/⌘+G`), locally and over SSH: branches, modified files and diff, stage/unstage/discard, **commit** with model-generated message, fetch/pull (`--ff-only`)/push, history.
 
-### Serveurs MCP
-Configuration au **format de Claude Desktop** (Réglages → MCP) :
+### MCP servers
+Configuration in the **Claude Desktop format** (Settings → MCP):
 
 ```json
 {
   "mcpServers": {
-    "fichiers": {
+    "files": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/moi/Documents"]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/Documents"]
     },
-    "distant": {
+    "remote": {
       "url": "https://mcp.example.org/mcp",
-      "headers": { "Authorization": "Bearer JETON" }
+      "headers": { "Authorization": "Bearer TOKEN" }
     }
   }
 }
 ```
 
-- Transports **stdio** et **Streamable HTTP**, protocole **MCP 2026-07-28** avec repli automatique (≤ 2025-11-25)
-- Chaque appel demande votre accord, avec « Toujours autoriser cet outil »
-- Non pris en charge : OAuth des serveurs distants (utilisez un en-tête `Authorization`), sampling, elicitation
+- **stdio** and **Streamable HTTP** transports, **MCP 2026-07-28** protocol with automatic fallback (≤ 2025-11-25)
+- Each call requires your approval, with "Always allow this tool"
+- Not supported: OAuth for remote servers (use an `Authorization` header), sampling, elicitation
 
-### Suivi de l'agent
-- **Barre d'activité** : phase en cours, chronomètre, numéro d'étape ; bilan en fin de tâche avec bouton **Continuer**
-- **Résilience** : nouvel essai automatique (5 fois, `Retry-After` respecté) sur 429/5xx et coupures réseau ; flux muet 120 s interrompu
-- **Jauge de contexte** et **compaction automatique** à 80 % (résumé par le modèle)
-- **Consommation** : tokens et coût estimé par conversation et par jour, d'après les **tarifs publiés par l'API**, comme Venice facture : entrée relue depuis le **cache de contexte** au tarif réduit, écriture en cache, tarif « contexte long » au-delà du seuil du modèle. Chaque conversation envoie sa propre clé de cache (`prompt_cache_key`) pour que l'historique renvoyé à chaque étape de l'agent soit relu en cache
-- **Forfait Venice** : jauge en bas de la barre latérale (DIEM du jour, crédits inclus à l'abonnement ou solde), détail dans Réglages → Utilisation : soldes utilisables par la clé, réinitialisation quotidienne, palier et limites de débit du modèle. Avec une **clé ADMIN** facultative (Venice réserve `/billing` à ce type de clé) : pourcentage des DIEM du jour, crédits du forfait consommés depuis le dernier renouvellement, **relevé facturé** par jour et par modèle (7 à 90 jours)
-- **Alertes** : solde (USD + crédits du forfait) sous un seuil, budget mensuel estimé dépassé (Réglages → Utilisation)
-- **Mises à jour** signées (minisign), désactivables
+### Agent tracking
+- **Activity bar**: current phase, timer, step number; end-of-task summary with **Continue** button
+- **Resilience**: automatic retry (5 times, `Retry-After` honored) on 429/5xx and network drops; 120 s silent stream aborted
+- **Context gauge** and **automatic compaction** at 80% (model summary)
+- **Usage**: tokens and estimated cost per conversation and per day, based on the **rates published by the API**, as Venice bills: input re-read from the **context cache** at the reduced rate, cache writes, "long context" rate beyond the model threshold. Each conversation sends its own cache key (`prompt_cache_key`) so the history re-sent at each agent step is read from cache
+- **Venice plan**: gauge at the bottom of the sidebar (daily DIEM, subscription credits or balance), detail in Settings → Usage: balances usable by the key, daily reset, model tier and rate limits. With an optional **ADMIN key** (Venice reserves `/billing` for this key type): percentage of daily DIEM, plan credits consumed since the last renewal, **billed statement** per day and per model (7 to 90 days)
+- **Alerts**: balance (USD + plan credits) below a threshold, estimated monthly budget exceeded (Settings → Usage)
+- Signed **updates** (minisign), can be disabled
 
-### Raccourcis
-`Ctrl/⌘+N` nouvelle conversation · `Ctrl/⌘+1` / `2` Chat / Code · `Ctrl/⌘+K` recherche · `Ctrl/⌘+B` barre latérale · `Ctrl/⌘+,` réglages · `Ctrl/⌘+G` panneau Git · `Ctrl/⌘+Maj+D` dictée · `Échap` arrêter
+### Shortcuts
+`Ctrl/⌘+N` new conversation · `Ctrl/⌘+1` / `2` Chat / Code · `Ctrl/⌘+K` search · `Ctrl/⌘+B` sidebar · `Ctrl/⌘+,` settings · `Ctrl/⌘+G` Git panel · `Ctrl/⌘+Shift+D` dictation · `Esc` stop
 
-**Raccourci global** `Ctrl/⌘+Maj+Espace` (modifiable, Réglages → Général) : ramène la fenêtre au premier plan depuis n'importe quelle application, sur une nouvelle conversation. Sous Wayland, le bureau peut bloquer les raccourcis globaux.
+**Global shortcut** `Ctrl/⌘+Shift+Space` (configurable, Settings → General): brings the window to the foreground from any application, on a new conversation. On Wayland, the desktop may block global shortcuts.
 
-## Vie privée et sécurité
+## Privacy and security
 
-| Point | Choix |
+| Point | Choice |
 |---|---|
-| Télémétrie | Aucune. Seule requête non sollicitée : vérification de mise à jour (`api.github.com`, sans identifiant), désactivable. |
-| Modèles | **Privés uniquement** par défaut (exécutés par Venice sans conservation). Les modèles de fournisseurs tiers sont signalés ◐ et masqués tant que vous ne les activez pas. |
-| Invite système Venice | Désactivée par défaut (`include_venice_system_prompt: false`) : seules vos instructions s'appliquent. |
-| Clé API | **Trousseau du système** (Keychain, Credential Manager, Secret Service/KWallet). Repli : variable `VENICE_API_KEY`. Clé ADMIN facultative (relevés) : trousseau aussi, ou `VENICE_ADMIN_KEY` ; utilisée uniquement en lecture sur `/billing`. |
-| Appels réseau | Faits **côté Rust** (magasin de certificats du système) ; la clé n'est jamais exposée à la WebView. Destinations : l'URL d'API configurée, l'instance SearXNG éventuelle, les pages lues par `fetch_url`, vos serveurs MCP, votre serveur de transcription. |
-| Conversations | Fichiers JSON locaux, jamais synchronisés, **chiffrés par défaut** (XChaCha20-Poly1305, clé de 256 bits dans le trousseau) : conversations (images générées comprises), index, projets et `mcp.json`. Clé de récupération à sauvegarder dans votre gestionnaire de mots de passe (Réglages → Général). |
-| Sauvegarde | Export/import de toutes les données dans un fichier `.vdbk` chiffré par **phrase de passe** (Argon2id 64 Mio + XChaCha20-Poly1305, en-tête authentifié), indépendant du trousseau : pour changer d'ordinateur. Clé API jamais incluse ; données rechiffrées avec la clé locale à l'import. |
-| E2EE | Modèles 🔐 : attestation de l'enclave vérifiée localement, messages chiffrés avant de quitter la machine. Voir plus haut. |
-| WebView | CSP stricte (aucune ressource distante, donc aucun pixel de suivi), HTML assaini par DOMPurify, liens ouverts dans le navigateur du système. |
-| Agent de code | Dossiers autorisés uniquement via la boîte de dialogue native ou une connexion SSH validée. ⚠️ En mode **Autonome**, les commandes s'exécutent avec vos droits sans confirmation : à réserver aux projets de confiance. |
-| Voix | Micro ouvert uniquement pendant l'enregistrement ou la conversation vocale ; audio en mémoire. Synthèse vocale lue en mémoire, jamais enregistrée. |
-| Médias générés | Vidéos et musiques supprimées chez Venice dès récupération (`delete_media_on_completion`), stockées chiffrées en local. |
-| Auto-hébergement | URL d'API configurable : tout serveur compatible OpenAI (vLLM, Ollama, llama.cpp…), par ex. `http://localhost:11434/v1`. HTTP en clair accepté seulement sur `localhost`. Avec SearXNG, l'extraction PDF locale et un serveur de transcription local, fonctionnement **100 % local** possible (images, synthèse vocale et recherche intégrée nécessitent l'API Venice). |
+| Telemetry | None. Only unsolicited request: update check (`api.github.com`, no identifier), can be disabled. |
+| Models | **Private only** by default (run by Venice without retention). Third-party models are flagged ◐ and hidden until you enable them. |
+| Venice system prompt | Off by default (`include_venice_system_prompt: false`): only your instructions apply. |
+| API key | **System keychain** (Keychain, Credential Manager, Secret Service/KWallet). Fallback: `VENICE_API_KEY` variable. Optional ADMIN key (statements): keychain too, or `VENICE_ADMIN_KEY`; used read-only on `/billing`. |
+| Network calls | Made **on the Rust side** (system certificate store); the key is never exposed to the WebView. Destinations: the configured API URL, the optional SearXNG instance, pages read by `fetch_url`, your MCP servers, your transcription server. |
+| Conversations | Local JSON files, never synced, **encrypted by default** (XChaCha20-Poly1305, 256-bit key in the keychain): conversations (including generated images), index, projects and `mcp.json`. Recovery key to back up in your password manager (Settings → General). |
+| Backup | Export/import all data in a `.vdbk` file encrypted with a **passphrase** (Argon2id 64 MiB + XChaCha20-Poly1305, authenticated header), independent of the keychain: to switch computers. API key never included; data re-encrypted with the local key on import. |
+| E2EE | 🔐 models: enclave attestation verified locally, messages encrypted before leaving the machine. See above. |
+| WebView | Strict CSP (no remote resources, hence no tracking pixel), HTML sanitized by DOMPurify, links opened in the system browser. |
+| Code agent | Allowed folders only via the native dialog or a validated SSH connection. ⚠️ In **Autonomous** mode, commands run with your permissions without confirmation: reserve for trusted projects. |
+| Voice | Microphone open only during recording or voice conversation; audio in memory. Speech synthesis played in memory, never recorded. |
+| Generated media | Videos and music deleted from Venice upon retrieval (`delete_media_on_completion`), stored encrypted locally. |
+| Self-hosting | Configurable API URL: any OpenAI-compatible server (vLLM, Ollama, llama.cpp…), e.g. `http://localhost:11434/v1`. Plain HTTP only accepted on `localhost`. With SearXNG, local PDF extraction and a local transcription server, **100% local** operation is possible (images, speech synthesis and built-in search require the Venice API). |
 
-Emplacements locaux :
+Local paths:
 
-| OS | Données (conversations, dossiers autorisés) | Réglages (`settings.json`, `mcp.json`) |
+| OS | Data (conversations, allowed folders) | Settings (`settings.json`, `mcp.json`) |
 |---|---|---|
 | Linux | `~/.local/share/dev.r0mish.venice-desktop/` (+ `projects/`) | `~/.config/dev.r0mish.venice-desktop/` |
-| macOS | `~/Library/Application Support/dev.r0mish.venice-desktop/` | idem |
-| Windows | `%APPDATA%\dev.r0mish.venice-desktop\` | idem |
+| macOS | `~/Library/Application Support/dev.r0mish.venice-desktop/` | same |
+| Windows | `%APPDATA%\dev.r0mish.venice-desktop\` | same |
 
 ## Installation
 
-### Binaires
+### Binaries
 
-Installateurs dans les [Releases](https://github.com/r0mish/Venice-Desktop/releases) : `_arm64.dmg` (Mac Apple Silicon M1…M4 ; pas de version Intel), `.exe`/`.msi` (Windows), `.deb`, `.rpm` et `.AppImage` (Linux).
+Installers in the [Releases](https://github.com/r0mish/Venice-Desktop/releases): `_arm64.dmg` (Mac Apple Silicon M1…M4; no Intel build), `.exe`/`.msi` (Windows), `.deb`, `.rpm` and `.AppImage` (Linux).
 
-Une release est construite et publiée automatiquement pour tous les systèmes dès qu'une version jamais publiée (`version` dans `src-tauri/tauri.conf.json`) arrive sur `main` ; lancement manuel possible : Actions → Release → Run workflow.
+A release is built and published automatically for all systems as soon as a never-published version (`version` in `src-tauri/tauri.conf.json`) lands on `main`; manual launch possible: Actions → Release → Run workflow.
 
-Les binaires ne sont pas signés :
-- **macOS** (signature ad hoc, sans compte développeur Apple) : au premier lancement, macOS bloque l'app ; ouvrez Réglages Système → Confidentialité et sécurité → « Ouvrir quand même ». Ou, dans un terminal : `xattr -cr "/Applications/Venice Desktop.app"`
-- **Windows** : SmartScreen → « Informations complémentaires » → « Exécuter quand même »
+The binaries are not signed:
+- **macOS** (ad-hoc signature, no Apple developer account): on first launch, macOS blocks the app; open System Settings → Privacy & Security → "Open Anyway". Or, in a terminal: `xattr -cr "/Applications/Venice Desktop.app"`
+- **Windows**: SmartScreen → "More info" → "Run anyway"
 
-### Mises à jour signées (mainteneurs)
+### Signed updates (maintainers)
 
-Une seule fois :
+Once only:
 
 ```bash
 npx @tauri-apps/cli signer generate -w ~/.tauri/venice-desktop.key
 ```
 
-Puis dans le dépôt GitHub → Settings → Secrets and variables → Actions :
-- secret `TAURI_SIGNING_PRIVATE_KEY` : contenu de `~/.tauri/venice-desktop.key`
-- secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` : le mot de passe choisi
-- variable `TAURI_UPDATER_PUBKEY` : contenu de `~/.tauri/venice-desktop.key.pub`
+Then in the GitHub repo → Settings → Secrets and variables → Actions:
+- secret `TAURI_SIGNING_PRIVATE_KEY`: contents of `~/.tauri/venice-desktop.key`
+- secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: the chosen password
+- variable `TAURI_UPDATER_PUBKEY`: contents of `~/.tauri/venice-desktop.key.pub`
 
-Sans ces clés, tout fonctionne (téléchargement manuel des mises à jour).
+Without these keys, everything works (manual download of updates).
 
-### Compilation
+### Build
 
-Prérequis : [Rust](https://rustup.rs) stable, Node.js ≥ 20, et sous Linux :
+Prerequisites: stable [Rust](https://rustup.rs), Node.js ≥ 20, and on Linux:
 
 ```bash
 # Debian / Ubuntu
@@ -207,65 +207,66 @@ sudo dnf install webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel o
 
 ```bash
 npm ci
-npm run tauri dev      # développement
-npm run tauri build    # installateurs dans src-tauri/target/release/bundle/
+npm run tauri dev      # development
+npm run tauri build    # installers in src-tauri/target/release/bundle/
 ```
 
 ## Architecture
 
 ```
-src/                    Interface (TypeScript, sans framework)
-  main.ts               Démarrage, raccourcis clavier
-  state.ts, ui.ts       État partagé, notifications, thème, modèles (confidentialité, choix automatique)
-  sidebar.ts            Barre latérale : conversations, recherche, projets
-  chrome.ts, thread.ts  Barre du haut et compositeur (Web, Image, format), fil des messages, sources
-  run.ts                Envoi, boucle d'agent (streaming, outils, approbations, contexte), génération d'images
-  speech.ts             Lecture à voix haute ; voice-ui.ts : conversation vocale
-  branches.ts           Versions de messages ; lightbox.ts, gallery-ui.ts : visionneuse, galerie
-  characters-ui.ts, templates-ui.ts, budget.ts   Personnages, modèles de messages, alertes
-  attachments.ts        Pièces jointes (images, PDF, texte)
-  settings-ui.ts        Réglages ; plan.ts : forfait Venice (jauge, relevé) ; updates-ui.ts : mises à jour
-  agent.ts              Invites système, conversion API, politique d'approbation, cartes d'outils
+src/                    UI (TypeScript, no framework)
+  main.ts               Startup, keyboard shortcuts
+  state.ts, ui.ts       Shared state, notifications, theme, models (privacy, automatic selection)
+  sidebar.ts            Sidebar: conversations, search, projects
+  chrome.ts, thread.ts  Top bar and composer (Web, Image, aspect), message thread, sources
+  run.ts                Sending, agent loop (streaming, tools, approvals, context), image generation
+  speech.ts             Read aloud; voice-ui.ts: voice conversation
+  branches.ts           Message versions; lightbox.ts, gallery-ui.ts: viewer, gallery
+  characters-ui.ts, templates-ui.ts, budget.ts   Characters, message templates, alerts
+  attachments.ts        Attachments (images, PDF, text)
+  settings-ui.ts        Settings; plan.ts: Venice plan (gauge, statement); updates-ui.ts: updates
+  agent.ts              System prompts, API conversion, approval policy, tool cards
   markdown.ts           marked + highlight.js + DOMPurify
-  api.ts                Appels IPC typés vers Rust
-  projects-ui.ts        Projets (consignes, fichiers de référence)
-  dictation.ts          Dictée vocale
-  ssh-ui.ts, git-ui.ts  Serveurs SSH, panneau Git
+  api.ts                Typed IPC calls to Rust
+  projects-ui.ts        Projects (instructions, reference files)
+  dictation.ts          Voice dictation
+  ssh-ui.ts, git-ui.ts  SSH servers, Git panel
+  i18n.ts               French / English dictionaries and language switching
 src-tauri/src/
-  lib.rs                Commandes Tauri, trousseau, annulation, PDF, images, voix
-  venice.rs             Client HTTP : chat en streaming (venice_parameters, citations, <think>), modèles,
-                        recherche, transcription, synthèse vocale, images, solde
-  tools.rs              Registre des outils et exécution
-  workspace.rs          Outils de code confinés au dossier de projet
-  web.rs                SearXNG, lecture de pages (protection réseau local)
-  mcp.rs                Client MCP stdio / HTTP, double génération de protocole
-  storage.rs            Stockage JSON atomique, export Markdown, recherche plein texte
-  vault.rs              Chiffrement local (XChaCha20-Poly1305, clé dans le trousseau)
-  e2ee.rs               Chiffrement de bout en bout : attestation TDX, ECDH secp256k1, AES-GCM
-  backup.rs             Sauvegarde chiffrée par phrase de passe (Argon2id)
-  semantic.rs           Recherche sémantique : embeddings, index chiffré incrémental
-  plan.rs               Forfait : soldes et limites de la clé, crédits depuis le dernier renouvellement
-  textsearch.rs         Recherche locale : plein texte, découpage et classement BM25
-  knowledge.rs          Fichiers de référence des projets : en entier ou extraits pertinents
-  audio.rs              Capture du micro (cpal), rééchantillonnage 16 kHz, WAV en mémoire
-  target.rs, ssh.rs     Dossier de projet local ou distant (OpenSSH), fichiers de consignes
-  askpass.rs            Mots de passe et codes 2FA SSH (SSH_ASKPASS relayé, trousseau)
-  git.rs, shell.rs      Git, choix du shell (bash, Git Bash, PowerShell)
-e2e/                    Tests de bout en bout : l'application réelle pilotée par tauri-driver
-                        (WebDriver) contre un faux serveur Venice (enclave E2EE simulée comprise)
-                        et de vrais sshd
+  lib.rs                Tauri commands, keychain, cancellation, PDF, images, voice
+  venice.rs             HTTP client: streaming chat (venice_parameters, citations,  thinking), models,
+                        search, transcription, speech synthesis, images, balance
+  tools.rs              Tool registry and execution
+  workspace.rs          Code tools confined to the project folder
+  web.rs                SearXNG, page reading (local network protection)
+  mcp.rs                MCP client stdio / HTTP, dual protocol generation
+  storage.rs            Atomic JSON storage, Markdown export, full-text search
+  vault.rs              Local encryption (XChaCha20-Poly1305, key in keychain)
+  e2ee.rs               End-to-end encryption: TDX attestation, ECDH secp256k1, AES-GCM
+  backup.rs             Passphrase-encrypted backup (Argon2id)
+  semantic.rs           Semantic search: embeddings, incremental encrypted index
+  plan.rs               Plan: key balances and limits, credits since last renewal
+  textsearch.rs         Local search: full text, chunking and BM25 ranking
+  knowledge.rs          Project reference files: full or relevant excerpts
+  audio.rs              Microphone capture (cpal), 16 kHz resampling, WAV in memory
+  target.rs, ssh.rs     Local or remote project folder (OpenSSH), instruction files
+  askpass.rs            SSH passwords and 2FA codes (relayed SSH_ASKPASS, keychain)
+  git.rs, shell.rs      Git, shell selection (bash, Git Bash, PowerShell)
+e2e/                    End-to-end tests: the real app driven by tauri-driver
+                        (WebDriver) against a fake Venice server (simulated E2EE enclave included)
+                        and real sshd
 ```
 
 ### Tests
 
 ```bash
-cd src-tauri && cargo test                               # tests unitaires Rust
-npx tauri build --debug --no-bundle                      # Linux : app de test
-xvfb-run -a npm run test:e2e                             # tests de bout en bout (tauri-driver, WebKitWebDriver)
+cd src-tauri && cargo test                               # Rust unit tests
+npx tauri build --debug --no-bundle                      # Linux: test app
+xvfb-run -a npm run test:e2e                             # end-to-end tests (tauri-driver, WebKitWebDriver)
 ```
 
-Tauri 2 utilise la WebView native de l'OS (WebKit, WebView2) : binaire d'environ 10-15 Mo, contre ~150 Mo pour une app Electron.
+Tauri 2 uses the OS native WebView (WebKit, WebView2): a binary of about 10-15 MB, versus ~150 MB for an Electron app.
 
-## Licence
+## License
 
 MIT

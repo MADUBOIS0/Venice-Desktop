@@ -3,6 +3,7 @@ import { api, type TextFile } from "./api";
 import { escapeHtml } from "./markdown";
 import { $, el, errMsg, state } from "./state";
 import { icons, toast } from "./ui";
+import { t } from "./i18n";
 
 const MAX_TEXT_FILE = 512 * 1024;
 const MAX_PDF = 50 * 1024 * 1024;
@@ -15,8 +16,8 @@ const MEDIA_RE = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|webm|mp4|mov|mkv)$/i;
 export function renderAttachments() {
   const { images, files } = state.pending;
   el.attachments.innerHTML =
-    images.map((src, i) => `<span class="att img"><img src="${src}" alt="" /><button type="button" data-rm="img:${i}" title="Retirer">×</button></span>`).join("") +
-    files.map((f, i) => `<span class="att chip">${icons.file}${escapeHtml(f.name)}<button type="button" data-rm="file:${i}" title="Retirer">×</button></span>`).join("");
+    images.map((src, i) => `<span class="att img"><img src="${src}" alt="" /><button type="button" data-rm="img:${i}" title="${t("removeWord")}">×</button></span>`).join("") +
+    files.map((f, i) => `<span class="att chip">${icons.file}${escapeHtml(f.name)}<button type="button" data-rm="file:${i}" title="${t("removeWord")}">×</button></span>`).join("");
 }
 
 el.attachments.addEventListener("click", (e) => {
@@ -55,14 +56,14 @@ async function imageToDataUrl(file: File): Promise<string> {
 }
 
 async function addPdf(file: File) {
-  if (file.size > MAX_PDF) throw new Error(`trop volumineux (max ${MAX_PDF / 1048576} Mo)`);
-  const placeholder: TextFile = { name: `${file.name} (conversion…)`, text: "" };
+  if (file.size > MAX_PDF) throw new Error(`${t("tooLargeFile")} ${MAX_PDF / 1048576} ${t("mo")}`);
+  const placeholder: TextFile = { name: `${file.name} (${t("conversionWord")})`, text: "" };
   state.pending.files.push(placeholder);
   renderAttachments();
   try {
     const b64 = (await readAsDataUrl(file)).split(",")[1];
     const { text } = await api.processDocument(b64);
-    if (!text.trim()) throw new Error("aucun texte extrait");
+    if (!text.trim()) throw new Error(t("noTextExtracted"));
     placeholder.name = file.name;
     placeholder.text = text;
   } catch (e) {
@@ -75,15 +76,15 @@ async function addPdf(file: File) {
 
 /** Fichier audio ou vidéo : transcrit, puis joint comme texte (réunion, podcast, mémo…). */
 async function addMedia(file: File) {
-  if (file.size > MAX_MEDIA) throw new Error(`trop volumineux (max ${MAX_MEDIA / 1048576} Mo)`);
-  const placeholder: TextFile = { name: `${file.name} (transcription…)`, text: "" };
+  if (file.size > MAX_MEDIA) throw new Error(`${t("tooLargeFile")} ${MAX_MEDIA / 1048576} ${t("mo")}`);
+  const placeholder: TextFile = { name: `${file.name} (${t("transcriptionWord")})`, text: "" };
   state.pending.files.push(placeholder);
   renderAttachments();
   try {
     const b64 = (await readAsDataUrl(file)).split(",")[1];
     const text = await api.transcribeFile(file.name, file.type || "application/octet-stream", b64);
-    if (!text.trim()) throw new Error("rien n'a été reconnu");
-    placeholder.name = `${file.name} (transcription)`;
+    if (!text.trim()) throw new Error(t("nothingRecognized"));
+    placeholder.name = `${file.name} (${t("transcriptionWord2")})`;
     placeholder.text = text;
   } catch (e) {
     state.pending.files.splice(state.pending.files.indexOf(placeholder), 1);
@@ -110,12 +111,12 @@ async function addFiles(list: Iterable<File>) {
         continue;
       }
       if (file.size > MAX_TEXT_FILE) {
-        toast(`${file.name} : trop volumineux (max ${MAX_TEXT_FILE / 1024} Ko)`, true);
+        toast(`${file.name} : ${t("tooLargeKo")} ${MAX_TEXT_FILE / 1024} ${t("ko")}`, true);
         continue;
       }
       const buf = new Uint8Array(await file.arrayBuffer());
       if (buf.subarray(0, 8000).includes(0)) {
-        toast(`${file.name} : format non pris en charge (images, PDF, audio, vidéo et fichiers texte)`, true);
+        toast(`${file.name} : ${t("unsupportedFormatFull")}`, true);
         continue;
       }
       state.pending.files.push({ name: file.name, text: new TextDecoder().decode(buf) });

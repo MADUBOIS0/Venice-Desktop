@@ -7,8 +7,9 @@ import { $, defaultModelFor, el, errMsg, state, uid } from "./state";
 import { applyTheme, autoModel, copy, fillModelSelect, fillTopModelSelect, loadModels, toast } from "./ui";
 import { refreshConvs, renderSidebar } from "./sidebar";
 import { renderChrome } from "./chrome";
-import { renderWelcome } from "./thread";
+import { renderWelcome, renderConversation } from "./thread";
 import { refreshPlan, renderAnalytics, renderPlanPanel } from "./plan";
+import { applyStaticI18n, setLang, t, locale, type Lang } from "./i18n";
 
 // ---------------------------------------------------------------- réglages
 
@@ -20,6 +21,7 @@ const s = {
   temp: $<HTMLInputElement>("#s-temp"),
   max: $<HTMLInputElement>("#s-max"),
   theme: $<HTMLSelectElement>("#s-theme"),
+  lang: $<HTMLSelectElement>("#s-lang"),
   enter: $<HTMLInputElement>("#s-enter"),
   base: $<HTMLInputElement>("#s-base"),
   webProvider: $<HTMLSelectElement>("#s-web-provider"),
@@ -100,7 +102,7 @@ function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault
             (p, i) => `<div class="prompt-row" data-i="${i}">
             <div class="row">
               <input data-f="name" value="${escapeHtml(p.name)}" placeholder="${escapeHtml(opts.namePh)}" spellcheck="false" />
-              ${opts.withDefault ? `<label class="check"><input type="checkbox" data-f="default"${p.id === def ? " checked" : ""} /> par défaut</label>` : ""}
+              ${opts.withDefault ? `<label class="check"><input type="checkbox" data-f="default"${p.id === def ? " checked" : ""} /> ${t("defaultLabel")}</label>` : ""}
               <button type="button" class="btn-ghost sm danger" data-del title="Supprimer">Supprimer</button>
             </div>
             <textarea data-f="text" rows="3" placeholder="${escapeHtml(opts.textPh)}">${escapeHtml(p.text)}</textarea>
@@ -150,23 +152,23 @@ function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault
 
 const promptEditor = presetEditor(s.prompts, $("#s-prompt-add"), {
   withDefault: true,
-  namePh: "Nom (ex. : Admin Linux, Traducteur…)",
-  textPh: "Ex. : Tu es un administrateur système Linux expérimenté. Réponds en français, avec des commandes prêtes à copier.",
-  empty: "Aucune instruction enregistrée.",
+  namePh: t("presetNamePh"),
+  textPh: t("presetTextPh"),
+  empty: t("noInstructionsSaved"),
 });
 const templateEditor = presetEditor($("#s-templates"), $("#s-template-add"), {
   withDefault: false,
-  namePh: "Nom court (ex. : resume, mail, revue)",
-  textPh: "Ex. : Résume le texte suivant en 5 points clés :",
-  empty: "Aucun modèle de message.",
+  namePh: t("templateNamePh"),
+  textPh: t("templateTextPh"),
+  empty: t("noTemplates"),
 });
 
 function renderShellInfo() {
   const p = state.platform;
   s.shellWrap.hidden = p.os !== "windows";
-  s.shellInfo.innerHTML = `Shell utilisé par l'agent : <strong>${escapeHtml(p.shell)}</strong>${p.shellPath ? ` — <code>${escapeHtml(p.shellPath)}</code>` : ""}${
+  s.shellInfo.innerHTML = `${t("shellUsedBy")} <strong>${escapeHtml(p.shell)}</strong>${p.shellPath ? ` — <code>${escapeHtml(p.shellPath)}</code>` : ""}${
     p.os === "windows" && !/bash/i.test(p.shell)
-      ? '<br>Conseil : installez <a href="https://git-scm.com/download/win" data-external>Git pour Windows</a> pour que l\'agent dispose de bash, la syntaxe que les modèles maîtrisent le mieux.'
+      ? `<br>${t("shellAdvice")}`
       : ""
   }`;
 }
@@ -183,7 +185,7 @@ function parsePrices(text: string): Settings["prices"] {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     const m = line.match(/^([\w.:-]+)\s*=\s*([\d.,]+)\s*\/\s*([\d.,]+)$/);
-    if (!m) throw new Error(`Tarifs, ligne ${n + 1} : format attendu « préfixe = entrée / sortie »`);
+    if (!m) throw new Error(t("pricesFormatError", { n: n + 1 }));
     out[m[1]] = [Number(m[2].replace(",", ".")), Number(m[3].replace(",", "."))];
   }
   return out;
@@ -192,12 +194,12 @@ function parsePrices(text: string): Settings["prices"] {
 async function renderUsageTab() {
   const log = await api.getUsage().catch(() => ({}));
   const { rows, total, unknown } = aggregate(log, Number(s.usagePeriod.value), state.settings);
-  s.usageTotal.textContent = rows.length ? `Total estimé : ${fmtCost(total)}${unknown ? " (+ modèles sans tarif)" : ""}` : "";
+  s.usageTotal.textContent = rows.length ? `${t("usageTotalEst")} ${fmtCost(total)}${unknown ? ` ${t("usageUnknownModels")}` : ""}` : "";
   s.usageTable.innerHTML = rows.length
-    ? `<table class="usage"><thead><tr><th>Modèle</th><th>Requêtes</th><th>Entrée</th><th>Sortie</th><th>Coût estimé</th></tr></thead><tbody>${rows
-        .map((r) => `<tr><td><code>${escapeHtml(r.model)}</code></td><td>${r.requests}</td><td title="${r.cached ? `dont ${r.cached.toLocaleString("fr-FR")} lus en cache (tarif réduit)` : ""}">${fmtTokens(r.prompt)}${r.cached ? ` <span class="muted">(${Math.round((r.cached / r.prompt) * 100)} % cache)</span>` : ""}</td><td>${fmtTokens(r.completion)}</td><td>${r.cost === null ? "tarif inconnu" : fmtCost(r.cost)}</td></tr>`)
+    ? `<table class="usage"><thead><tr><th>${t("modelColumn")}</th><th>${t("requestsColumn")}</th><th>${t("inputColumn")}</th><th>${t("outputColumn")}</th><th>${t("costColumn")}</th></tr></thead><tbody>${rows
+        .map((r) => `<tr><td><code>${escapeHtml(r.model)}</code></td><td>${r.requests}</td><td title="${r.cached ? t("readFromCache", { n: r.cached.toLocaleString(locale()) }) : ""}">${fmtTokens(r.prompt)}${r.cached ? ` <span class="muted">(${Math.round((r.cached / r.prompt) * 100)} ${t("cachePct")})</span>` : ""}</td><td>${fmtTokens(r.completion)}</td><td>${r.cost === null ? t("unknownRate") : fmtCost(r.cost)}</td></tr>`)
         .join("")}</tbody></table>`
-    : '<p class="muted small">Aucune consommation enregistrée sur cette période.</p>';
+    : `<p class="muted small">${t("noUsagePeriod")}</p>`;
 }
 s.usagePeriod.addEventListener("change", renderUsageTab);
 
@@ -220,10 +222,10 @@ export async function refreshKeyStatus() {
   const st = await api.keyStatus();
   state.keyConfigured = st.configured;
   s.keyStatus.textContent = !st.configured
-    ? "Aucune clé configurée."
+    ? t("noKeyConfigured")
     : st.source === "keyring"
-      ? "✓ Clé enregistrée dans le trousseau du système."
-      : "✓ Clé lue depuis la variable d'environnement VENICE_API_KEY.";
+      ? t("keyInKeychain")
+      : t("keyFromEnv");
 }
 
 function showTab(tab: string) {
@@ -236,14 +238,19 @@ document.querySelector(".settings-tabs")!.addEventListener("click", (e) => {
   if (b) showTab(b.dataset.tab!);
 });
 
-const STATE_LABEL = { starting: "démarrage…", ready: "connecté", error: "erreur", disabled: "désactivé" };
+const STATE_LABEL: Record<string, string> = {
+  starting: t("stateStarting"),
+  ready: t("stateReady"),
+  error: t("stateError"),
+  disabled: t("stateDisabled"),
+};
 
 function renderMcpStatus() {
   s.mcpStatus.innerHTML = state.mcp
     .map(
       (m) => `<div class="mcp-server" data-state="${m.state}">
         <div class="row"><span class="dot"></span><strong>${escapeHtml(m.name)}</strong>
-          <span class="muted small">${m.transport}${m.protocol ? ` · ${escapeHtml(m.protocol)}` : ""} · ${STATE_LABEL[m.state]}${m.state === "ready" ? ` · ${m.tools.length} outils` : ""}</span></div>
+          <span class="muted small">${m.transport}${m.protocol ? ` · ${escapeHtml(m.protocol)}` : ""} · ${STATE_LABEL[m.state]}${m.state === "ready" ? ` · ${m.tools.length} ${t("toolsWord")}` : ""}</span></div>
         ${m.error ? `<pre class="small">${escapeHtml(m.error)}</pre>` : ""}
         ${m.tools.length ? `<details><summary class="small">Outils</summary><ul class="small">${m.tools.map((t) => `<li><code>${escapeHtml(t.name)}</code> ${escapeHtml(t.description.slice(0, 140))}</li>`).join("")}</ul></details>` : ""}
       </div>`,
@@ -280,7 +287,7 @@ $("#mcp-apply").addEventListener("click", async () => {
   s.error.hidden = true;
   try {
     await api.mcpSaveConfig(s.mcp.value);
-    toast("Configuration MCP appliquée");
+    toast(t("mcpApplied"));
     pollMcp();
   } catch (e) {
     s.error.textContent = errMsg(e);
@@ -293,8 +300,8 @@ $("#mcp-example").addEventListener("click", () => {
 
 function renderWsList() {
   s.wsList.innerHTML = state.workspaces.length
-    ? state.workspaces.map((w) => `<div class="ws-row"><code>${escapeHtml(w)}</code><button type="button" class="btn-ghost sm danger" data-forget="${escapeHtml(w)}">Retirer</button></div>`).join("")
-    : '<p class="muted small">Aucun dossier.</p>';
+    ? state.workspaces.map((w) => `<div class="ws-row"><code>${escapeHtml(w)}</code><button type="button" class="btn-ghost sm danger" data-forget="${escapeHtml(w)}">${t("removeWord")}</button></div>`).join("")
+    : `<p class="muted small">${t("noFolders")}</p>`;
 }
 s.wsList.addEventListener("click", async (e) => {
   const w = (e.target as HTMLElement).dataset.forget;
@@ -311,12 +318,12 @@ function renderClonedVoices() {
   s.clonedVoices.innerHTML = voices
     .map(
       (v, i) => `<div class="ws-row"><span><strong>${escapeHtml(v.name)}</strong> <code>${escapeHtml(v.id)}</code> <span class="muted small">${escapeHtml(v.model)}</span></span>
-        <span class="row"><button type="button" class="btn-ghost sm" data-use-voice="${i}">Utiliser</button><button type="button" class="btn-ghost sm danger" data-rm-voice="${i}">Retirer</button></span></div>`,
+        <span class="row"><button type="button" class="btn-ghost sm" data-use-voice="${i}">${t("useWord")}</button><button type="button" class="btn-ghost sm danger" data-rm-voice="${i}">${t("removeWord")}</button></span></div>`,
     )
     .join("");
   const list = $<HTMLDataListElement>("#tts-voices");
   list.querySelectorAll("[data-cloned]").forEach((o) => o.remove());
-  for (const v of voices) list.insertAdjacentHTML("beforeend", `<option data-cloned value="${escapeHtml(v.id)}">${escapeHtml(v.name)} (voix clonée)</option>`);
+  for (const v of voices) list.insertAdjacentHTML("beforeend", `<option data-cloned value="${escapeHtml(v.id)}">${escapeHtml(v.name)} (${t("clonedVoice")})</option>`);
 }
 
 s.clonedVoices.addEventListener("click", (e) => {
@@ -339,7 +346,7 @@ $("#s-clone-voice").addEventListener("click", () => {
   const name = $<HTMLInputElement>("#s-clone-name");
   if (!name.value.trim()) {
     name.focus();
-    return toast("Donnez d'abord un nom à la voix.", true);
+    return toast(t("nameVoiceFirst"), true);
   }
   s.cloneFile.click();
 });
@@ -347,10 +354,10 @@ s.cloneFile.addEventListener("change", async () => {
   const file = s.cloneFile.files?.[0];
   s.cloneFile.value = "";
   if (!file) return;
-  if (file.size > 20 * 1024 * 1024) return toast("Échantillon trop volumineux (20 Mo max)", true);
+  if (file.size > 20 * 1024 * 1024) return toast(t("sampleTooLarge"), true);
   const nameInput = $<HTMLInputElement>("#s-clone-name");
   const name = nameInput.value.trim() || file.name.replace(/\.[^.]+$/, "");
-  s.cloneStatus.textContent = "Clonage en cours…";
+  s.cloneStatus.textContent = t("cloning");
   try {
     const b64 = await new Promise<string>((res, rej) => {
       const r = new FileReader();
@@ -364,12 +371,12 @@ s.cloneFile.addEventListener("change", async () => {
     await api.saveSettings(state.settings);
     s.ttsVoice.value = id;
     s.ttsModel.value = model;
-    s.cloneStatus.textContent = `✓ Voix « ${name} » créée et sélectionnée.`;
+    s.cloneStatus.textContent = t("voiceCreated", { name });
     nameInput.value = "";
     renderClonedVoices();
   } catch (e) {
     s.cloneStatus.textContent = "";
-    toast(`Clonage impossible : ${errMsg(e)}`, true);
+    toast(`${t("cloningFailed")} ${errMsg(e)}`, true);
   }
 });
 
@@ -383,7 +390,7 @@ s.webProvider.addEventListener("change", renderWebProvider);
 
 async function renderAdminKey() {
   const has = await api.adminKeyStatus().catch(() => false);
-  s.adminKeyStatus.textContent = has ? "✓ Clé ADMIN enregistrée dans le trousseau." : "Aucune clé ADMIN.";
+  s.adminKeyStatus.textContent = has ? t("adminKeySaved") : t("noAdminKey");
   s.adminKey.value = "";
 }
 
@@ -399,7 +406,7 @@ s.analyticsPeriod.addEventListener("change", () => renderAnalytics(s.analyticsPe
 $("#admin-key-save").addEventListener("click", async () => {
   try {
     await api.setAdminKey(s.adminKey.value);
-    toast("Clé ADMIN enregistrée");
+    toast(t("adminKeyRecorded"));
     await renderPlanTab(true);
   } catch (e) {
     toast(errMsg(e), true);
@@ -408,7 +415,7 @@ $("#admin-key-save").addEventListener("click", async () => {
 $("#admin-key-delete").addEventListener("click", async () => {
   try {
     await api.deleteAdminKey();
-    toast("Clé ADMIN supprimée");
+    toast(t("adminKeyRemoved"));
     await renderPlanTab(true);
   } catch (e) {
     toast(errMsg(e), true);
@@ -420,12 +427,12 @@ async function renderVaultStatus() {
   if (!v) return;
   s.vaultStatus.className = v.error ? "small error" : "muted small";
   s.vaultStatus.textContent = v.error
-    ? `⚠ Chiffrement inactif : ${v.error}`
+    ? `${t("encryptionInactive")} ${v.error}`
     : v.enabled
-      ? "✓ Données chiffrées sur cet appareil."
+      ? t("dataEncrypted")
       : v.hasKey
-        ? "Chiffrement désactivé (les données sont en clair sur le disque)."
-        : "Chiffrement désactivé.";
+        ? t("encryptionDisabledPlain")
+        : t("encryptionDisabled");
 }
 
 // ---------------------------------------------------------------- sauvegarde chiffrée
@@ -433,20 +440,20 @@ async function renderVaultStatus() {
 async function backup(action: "export" | "import", btn: HTMLButtonElement) {
   const pass = s.backupPass.value;
   if (pass.length < 12) {
-    toast("Phrase de passe : 12 caractères minimum", true);
+    toast(t("passphraseMin"), true);
     return s.backupPass.focus();
   }
   btn.disabled = true;
   const label = btn.textContent;
-  btn.textContent = action === "export" ? "Chiffrement…" : "Déchiffrement…";
+  btn.textContent = action === "export" ? t("encrypting") : t("decrypting");
   try {
     if (action === "export") {
       const n = await api.exportBackup(pass);
-      if (n != null) toast(`Sauvegarde chiffrée : ${n} fichier(s)`);
+      if (n != null) toast(t("backupDone", { n }));
     } else {
       const r = await api.importBackup(pass, s.backupSettings.checked);
       if (!r) return;
-      const msg = `Importé : ${r.conversations} conversation(s), ${r.projects} projet(s), ${r.media} média(s)${r.settings ? ", réglages" : ""}`;
+      const msg = t("importDone", { convs: r.conversations, projects: r.projects, media: r.media, settings: r.settings ? t("andSettings") : "" });
       if (r.settings) {
         // Réglages remplacés : rechargement complet de l'interface.
         try {
@@ -476,7 +483,7 @@ $("#vault-show").addEventListener("click", async () => {
     s.vaultKey.value = await api.vaultExportKey();
     s.vaultKey.readOnly = true;
     vaultMode = "copy";
-    s.vaultKeyAction.textContent = "Copier";
+    s.vaultKeyAction.textContent = t("copy");
     s.vaultKeyRow.hidden = false;
     s.vaultKey.select();
   } catch (e) {
@@ -486,9 +493,9 @@ $("#vault-show").addEventListener("click", async () => {
 $("#vault-restore").addEventListener("click", () => {
   s.vaultKey.value = "";
   s.vaultKey.readOnly = false;
-  s.vaultKey.placeholder = "Collez la clé de récupération";
+  s.vaultKey.placeholder = t("pasteRecoveryKey");
   vaultMode = "restore";
-  s.vaultKeyAction.textContent = "Restaurer";
+  s.vaultKeyAction.textContent = t("restoreWord");
   s.vaultKeyRow.hidden = false;
   s.vaultKey.focus();
 });
@@ -497,7 +504,7 @@ s.vaultKeyAction.addEventListener("click", async () => {
   try {
     await api.vaultImportKey(s.vaultKey.value);
     s.vaultKeyRow.hidden = true;
-    toast("Clé restaurée");
+    toast(t("keyRestored"));
     await refreshConvs();
     await loadProjects();
     renderSidebar();
@@ -528,6 +535,7 @@ export async function openSettings(tab = "general") {
   s.temp.value = st.temperature?.toString() ?? "";
   s.max.value = st.maxTokens?.toString() ?? "";
   s.theme.value = st.theme;
+  s.lang.value = st.language === "en" ? "en" : "fr";
   s.enter.checked = st.sendOnEnter;
   s.base.value = st.baseUrl;
   s.webProvider.value = st.webSearchProvider;
@@ -564,7 +572,7 @@ export async function openSettings(tab = "general") {
   s.vaultKeyRow.hidden = true;
   renderVaultStatus();
   renderShellInfo();
-  if (!s.updateStatus.textContent) s.updateStatus.textContent = `Version installée : ${state.platform.version}`;
+  if (!s.updateStatus.textContent) s.updateStatus.textContent = `${t("installedVersion")} ${state.platform.version}`;
   renderUsageTab();
   s.mcp.value = await api.mcpGetConfig().catch(() => "");
   s.error.hidden = true;
@@ -588,7 +596,7 @@ $("#save-key").addEventListener("click", async () => {
     fillModelSelect(s.imageModel, s.imageModel.value, { auto: true, kind: "image" });
     if (!state.current) renderWelcome();
     refreshPlan(true);
-    toast("Clé API enregistrée");
+    toast(t("apiKeySaved"));
   } catch (e) {
     s.error.textContent = errMsg(e);
     s.error.hidden = false;
@@ -604,6 +612,19 @@ $("#delete-key").addEventListener("click", async () => {
 
 $("#settings-cancel").addEventListener("click", () => el.settings.close());
 s.theme.addEventListener("change", () => applyTheme(s.theme.value as Settings["theme"]));
+s.lang.addEventListener("change", () => {
+  const lang = (s.lang.value === "en" ? "en" : "fr") as Lang;
+  setLang(lang);
+  document.documentElement.lang = lang;
+  applyStaticI18n(document);
+  // Met à jour la valeur affichée sans rouvrir la fenêtre.
+  state.settings.language = lang;
+  renderSidebar();
+  renderChrome();
+  renderUsageTab();
+  if (state.current) renderConversation(); else renderWelcome();
+  toast(lang === "en" ? "Language switched to English." : "Langue basculée en français.");
+});
 el.settings.addEventListener("close", () => applyTheme(state.settings.theme));
 
 $("#settings-form").addEventListener("submit", async (e) => {
@@ -622,6 +643,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     temperature: num(s.temp.value),
     maxTokens: num(s.max.value),
     theme: s.theme.value as Settings["theme"],
+    language: s.lang.value === "en" ? "en" : "fr",
     sendOnEnter: s.enter.checked,
     webSearchProvider: s.webProvider.value as Settings["webSearchProvider"],
     webSearchMode: s.webMode.value as Settings["webSearchMode"],
@@ -668,7 +690,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     return showTab("usage");
   }
   if (next.webSearchProvider === "searxng" && !/^https?:\/\//.test(next.searxngUrl)) {
-    s.error.textContent = "Indiquez l'URL de votre instance SearXNG (onglet Outils).";
+    s.error.textContent = t("searxUrlRequired");
     s.error.hidden = false;
     return;
   }
@@ -677,8 +699,8 @@ $("#settings-form").addEventListener("submit", async (e) => {
     await api.saveSettings(next);
     if (next.encryptData !== state.settings.encryptData || next.encryptData) {
       const v = await api.vaultStatus().catch(() => null);
-      if (v?.error && next.encryptData) toast(`Chiffrement inactif : ${v.error}`, true);
-      else if (next.encryptData !== state.settings.encryptData) toast(next.encryptData ? "Données chiffrées" : "Chiffrement désactivé : données déchiffrées");
+      if (v?.error && next.encryptData) toast(`${t("encryptionInactive")} ${v.error}`, true);
+      else if (next.encryptData !== state.settings.encryptData) toast(next.encryptData ? t("dataNowEncrypted") : t("dataNowDecrypted"));
     }
     const platformChanged = ["shell", "baseUrl", "webSearchProvider"].some((k) => next[k as keyof Settings] !== state.settings[k as keyof Settings]);
     const prev = state.settings;

@@ -78,6 +78,8 @@ export interface Settings {
   embeddingModel: string;
   /** Raccourci global qui affiche la fenêtre (vide = aucun). */
   globalShortcut: string;
+  /** Langue de l'interface : « fr » ou « en ». */
+  language?: string;
   settingsVersion?: number;
 }
 

@@ -1,5 +1,6 @@
 // Dictée vocale : capture native du micro, transcription par Venice (ou serveur compatible).
 import { api } from "./api";
+import { t } from "./i18n";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -20,10 +21,10 @@ function render() {
   btn.disabled = phase === "transcribing";
   btn.title =
     phase === "recording"
-      ? "Terminer et transcrire (Ctrl+Maj+D) · Échap pour annuler"
+      ? t("stopAndTranscribe")
       : phase === "transcribing"
-        ? "Transcription en cours…"
-        : "Dictée vocale (Ctrl+Maj+D)";
+        ? t("transcribing")
+        : t("dictationTitle");
   $("#dictation").hidden = phase !== "recording";
   $("#hint").hidden = phase === "recording";
 }
@@ -60,7 +61,7 @@ async function start() {
   starting = api
     .dictationStart((level) => {
       if (level < 0) {
-        notify("Durée maximale de dictée atteinte : transcription…");
+        notify(t("dictationMax"));
         stop(true);
       } else {
         setLevel(level);
@@ -100,7 +101,7 @@ async function stop(transcribe: boolean) {
   try {
     const res = await api.dictationStop(transcribe);
     if (res?.text) insertText(res.text);
-    else if (transcribe) notify("Rien n'a été reconnu.", true);
+    else if (transcribe) notify(t("dictationNothing"), true);
     if (res?.note) notify(res.note);
   } catch (e) {
     notify(errMsg(e), true);
