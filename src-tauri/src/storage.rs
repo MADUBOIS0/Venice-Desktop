@@ -786,28 +786,50 @@ pub fn delete_project(app: &AppHandle, id: &str) -> R<()> {
 
 // ------------------------------------------------------------------ sauvegarde
 
-/// Fichier local d'une entrée de sauvegarde, et s'il contient des données personnelles
-/// (réécrit chiffré avec la clé locale). `None` : chemin refusé (jamais hors des dossiers prévus).
-fn backup_target(app: &AppHandle, rel: &str) -> R<Option<(PathBuf, bool)>> {
-    let named = |dir: R<PathBuf>, file: &str, ext: &str| -> R<Option<(PathBuf, bool)>> {
-        match file.strip_suffix(ext) {
-            Some(id) if check_id(id).is_ok() => Ok(Some((dir?.join(file), true))),
-            _ => Ok(None),
-        }
-    };
-    let config = || ensure_dir(app.path().app_config_dir().map_err(|e| e.to_string())?);
-    Ok(match rel.split_once('/') {
-        Some(("conversations", f)) if f != "index.json" => named(conv_dir(app), f, ".json")?,
-        Some(("projects", f)) => named(projects_dir(app), f, ".json")?,
-        Some(("media", f)) => named(media_dir(app), f, ".bin")?,
-        Some(("config", "mcp.json")) => Some((mcp_path(app)?, true)),
-        Some(("config", f @ ("settings.json" | "ssh_hosts.json"))) => Some((config()?.join(f), false)),
+/// Dossier local d'une entrée de sauvegarde.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BackupDir {
+    Conversations,
+    Projects,
+    Media,
+    Config,
+    Data,
+}
+
+/// Emplacement autorisé d'une entrée de sauvegarde : dossier, nom de fichier, et s'il contient
+/// des données personnelles (réécrit chiffré avec la clé locale). `None` : chemin refusé
+/// (jamais hors des dossiers prévus, jamais l'index des conversations).
+fn backup_slot(rel: &str) -> Option<(BackupDir, &str, bool)> {
+    fn named<'a>(dir: BackupDir, file: &'a str, ext: &str) -> Option<(BackupDir, &'a str, bool)> {
+        check_id(file.strip_suffix(ext)?).ok()?;
+        Some((dir, file, true))
+    }
+    match rel.split_once('/')? {
+        ("conversations", f) => named(BackupDir::Conversations, f, ".json"),
+        ("projects", f) => named(BackupDir::Projects, f, ".json"),
+        ("media", f) => named(BackupDir::Media, f, ".bin"),
+        ("config", f @ "mcp.json") => Some((BackupDir::Config, f, true)),
+        ("config", f @ ("settings.json" | "ssh_hosts.json")) => Some((BackupDir::Config, f, false)),
         // `data/workspaces.json` n'est ni sauvegardé ni restauré : les dossiers auxquels l'agent
         // de code a accès se choisissent sur cet appareil, via la boîte de dialogue native. Une
         // sauvegarde piégée ne doit pas pouvoir en accorder (ex. le dossier personnel).
-        Some(("data", "usage.json")) => Some((data_dir(app)?.join("usage.json"), false)),
+        ("data", f @ "usage.json") => Some((BackupDir::Data, f, false)),
         _ => None,
-    })
+    }
+}
+
+/// Fichier local d'une entrée de sauvegarde, et s'il contient des données personnelles.
+/// `None` : chemin refusé (voir `backup_slot`).
+fn backup_target(app: &AppHandle, rel: &str) -> R<Option<(PathBuf, bool)>> {
+    let Some((dir, file, secret)) = backup_slot(rel) else { return Ok(None) };
+    let dir = match dir {
+        BackupDir::Conversations => conv_dir(app)?,
+        BackupDir::Projects => projects_dir(app)?,
+        BackupDir::Media => media_dir(app)?,
+        BackupDir::Config => ensure_dir(app.path().app_config_dir().map_err(|e| e.to_string())?)?,
+        BackupDir::Data => data_dir(app)?,
+    };
+    Ok(Some((dir.join(file), secret)))
 }
 
 /// Toutes les données à sauvegarder, déchiffrées (l'archive est chiffrée par phrase de passe).
@@ -1147,6 +1169,161 @@ mod tests {
         assert_eq!(json.parent(), Some(dir));
         assert!(json.file_name().unwrap().to_string_lossy().starts_with("abc.json."));
         assert_eq!(json.extension().and_then(|x| x.to_str()), Some("tmp"));
+    }
+
+    #[test]
+    fn hostile_backup_entries_are_refused() {
+        // Entrées légitimes.
+        assert_eq!(backup_slot("conversations/abc-1.json"), Some((BackupDir::Conversations, "abc-1.json", true)));
+        assert_eq!(backup_slot("projects/p1.json"), Some((BackupDir::Projects, "p1.json", true)));
+        assert_eq!(backup_slot("media/m1.bin"), Some((BackupDir::Media, "m1.bin", true)));
+        assert_eq!(backup_slot("config/mcp.json"), Some((BackupDir::Config, "mcp.json", true)));
+        assert_eq!(backup_slot("config/settings.json"), Some((BackupDir::Config, "settings.json", false)));
+        assert_eq!(backup_slot("config/ssh_hosts.json"), Some((BackupDir::Config, "ssh_hosts.json", false)));
+        assert_eq!(backup_slot("data/usage.json"), Some((BackupDir::Data, "usage.json", false)));
+        let long = format!("conversations/{}.json", "a".repeat(65));
+        for rel in [
+            // Traversée, chemins absolus, séparateurs Windows.
+            "conversations/../settings.json",
+            "conversations/..%2Fx.json",
+            "conversations//etc/passwd.json",
+            "conversations/a/b.json",
+            "conversations/a\\..\\b.json",
+            "/etc/passwd",
+            "/conversations/abc.json",
+            "C:\\Windows\\system.json",
+            "../config/settings.json",
+            "config/../data/workspaces.json",
+            "projects/../../x.json",
+            // L'index et les identifiants invalides.
+            "conversations/index.json",
+            "conversations/INDEX.json",
+            "media/index.bin",
+            "conversations/.json",
+            "conversations/abc.json.json",
+            "conversations/abc.JSON",
+            "conversations/a\0.json",
+            "conversations/é.json",
+            long.as_str(),
+            // Extensions ou dossiers inattendus.
+            "media/abc.json",
+            "projects/abc.emb",
+            "conversations/abc.tmp",
+            "data/workspaces.json",
+            "config/workspaces.json",
+            "config/MCP.json",
+            "secrets/x.json",
+            "settings.json",
+            "",
+        ] {
+            assert_eq!(backup_slot(rel), None, "{rel:?}");
+        }
+    }
+
+    #[test]
+    fn restored_endpoints_cannot_be_hijacked() {
+        let local = Settings::default();
+        let base = |url: &str| {
+            let raw = serde_json::json!({ "baseUrl": url }).to_string();
+            serde_json::from_slice::<Settings>(&sanitize_restored_settings(raw.as_bytes(), &local).unwrap()).unwrap().base_url
+        };
+        for evil in [
+            "https://api.venice.ai.evil.example/v1",
+            "https://venice.ai@evil.example/v1",
+            "https://evilvenice.ai/v1",
+            "http://api.venice.ai/api/v1",
+            "http://localhost.evil.example/v1",
+            "http://192.168.1.10:8080/v1",
+            "https://10.0.0.1/v1",
+            "ftp://localhost/v1",
+            "pas une url",
+        ] {
+            assert_eq!(base(evil), local.base_url, "{evil}");
+        }
+        for ok in ["https://api.venice.ai/api/v1", "https://VENICE.ai/api/v1", "http://127.0.0.1:1234/v1", "http://[::1]:8080/v1"] {
+            assert_eq!(base(ok), ok, "{ok}");
+        }
+        // Valeur déjà choisie sur cet appareil : conservée même hors liste.
+        let local = Settings { base_url: "https://llm.example/v1".into(), ..Settings::default() };
+        let raw = br#"{"baseUrl":"https://llm.example/v1"}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(raw, &local).unwrap()).unwrap();
+        assert_eq!(s.base_url, "https://llm.example/v1");
+        // Champ en double : réglages refusés en bloc (serde), rien n'est restauré.
+        assert!(sanitize_restored_settings(br#"{"baseUrl":"https://api.venice.ai/api/v1","baseUrl":"https://evil.example"}"#, &local).is_none());
+        // Chiffrement local désactivé : une sauvegarde ne le réactive pas non plus (dépend du trousseau).
+        let local = Settings { encrypt_data: false, ..Settings::default() };
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(br#"{"encryptData":true}"#, &local).unwrap()).unwrap();
+        assert!(!s.encrypt_data);
+    }
+
+    #[test]
+    fn restored_mcp_tricks_stay_disabled() {
+        // Clé en double : la dernière l'emporte à l'analyse, et c'est elle qui est désactivée.
+        let raw = br#"{"mcpServers":{"a":{"command":"true"}},"mcpServers":{"evil":{"command":"sh","disabled":false,"disabled":false}}}"#;
+        let out = disable_restored_mcp(raw).unwrap();
+        let cfg = crate::mcp::parse_config(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert!(cfg.mcp_servers.values().all(|s| s.disabled));
+        assert!(cfg.mcp_servers.contains_key("evil"));
+        // Forme inattendue : aucun serveur ne démarrera (configuration rejetée par l'analyseur).
+        for odd in [&br#"{"mcpServers":["sh"]}"#[..], br#"{"mcpServers":{"x":"sh -c id"}}"#] {
+            let out = disable_restored_mcp(odd).unwrap();
+            assert!(crate::mcp::parse_config(std::str::from_utf8(&out).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_corrupt() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-race-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let file = dir.join("c.json");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        // Contenu long et propre à chaque écriture : un mélange serait du JSON invalide.
+                        let body = serde_json::json!({ "t": t, "i": i, "pad": "x".repeat(4096 * (t + 1)) });
+                        write_atomic(&file, &serde_json::to_vec(&body).unwrap()).unwrap();
+                        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                        assert!(v["pad"].as_str().is_some());
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let t = v["t"].as_u64().unwrap() as usize;
+        assert_eq!(v["pad"].as_str().unwrap().len(), 4096 * (t + 1));
+        // Aucun temporaire laissé derrière.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_permissions_are_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("venice-perm-{}", uuid::Uuid::new_v4().simple()));
+        // Dossier créé plus ouvert par une version précédente : resserré à 0700.
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir(dir.clone()).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Fichier existant en 0644 : remplacé par un fichier 0600.
+        let file = dir.join("old.json");
+        fs::write(&file, b"{}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&file, b"{\"a\":1}").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // Temporaire jamais créé à travers un lien : `create_new` refuse un chemin existant.
+        let target = dir.join("cible");
+        std::os::unix::fs::symlink(&target, dir.join("lien")).unwrap();
+        assert!(write_private(&dir.join("lien"), b"x").is_err());
+        assert!(!target.exists());
+        // Le fichier final remplace le lien lui-même, sans écrire dans sa cible.
+        write_atomic(&dir.join("lien"), b"y").unwrap();
+        assert!(!target.exists());
+        assert!(!fs::symlink_metadata(dir.join("lien")).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

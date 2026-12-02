@@ -239,4 +239,94 @@ mod tests {
         assert_ne!(*KEY.lock().unwrap(), Some([4u8; 32]));
         assert!(import_key("pas une clé", None).is_err());
     }
+
+    /// Les tests qui modifient l'état global (clé en cache, chiffrement actif/exigé) s'exécutent
+    /// l'un après l'autre et le remettent à zéro.
+    static STATE: Mutex<()> = Mutex::new(());
+
+    fn reset() {
+        ENABLED.store(false, Ordering::SeqCst);
+        set_required(false, false);
+        *KEY.lock().unwrap() = None;
+        *LAST_ERROR.lock().unwrap() = None;
+    }
+
+    /// Trousseau utilisable ici ? (absent du conteneur de test sans session D-Bus).
+    fn keychain_available() -> bool {
+        entry().and_then(|e| match e.get_password() {
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        })
+        .is_ok()
+    }
+
+    #[test]
+    fn required_encryption_never_writes_plaintext() {
+        let _g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        reset();
+        // Exigé, aucune clé (trousseau absent, verrouillé ou vide) et création interdite : refus.
+        set_required(true, false);
+        let err = encode(b"{\"title\":\"secret\"}").unwrap_err();
+        assert!(err.contains("rien n'est écrit en clair"), "{err}");
+        assert!(!enabled());
+        // Trousseau absent : même avec création autorisée, toujours un refus (jamais de clair).
+        if !keychain_available() {
+            set_required(true, true);
+            assert!(encode(b"secret").is_err());
+            assert!(!enabled());
+        }
+        // Clé de nouveau disponible : chiffré, et le chiffrement redevient actif.
+        set_required(true, false);
+        *KEY.lock().unwrap() = Some([9u8; 32]);
+        *LAST_ERROR.lock().unwrap() = Some("trousseau verrouillé".into());
+        let sealed = encode(b"secret").unwrap();
+        assert!(is_sealed(&sealed));
+        assert_eq!(open(&sealed, &[9u8; 32]).unwrap(), b"secret");
+        assert!(enabled());
+        assert!(LAST_ERROR.lock().unwrap().is_none());
+        // Actif mais clé perdue en cours de route (cache vidé, trousseau absent) : erreur, pas de clair.
+        if !keychain_available() {
+            *KEY.lock().unwrap() = None;
+            assert!(encode(b"secret").is_err());
+        }
+        // Désactivé explicitement par l'utilisateur : le clair redevient légitime.
+        ENABLED.store(false, Ordering::SeqCst);
+        set_required(false, false);
+        assert_eq!(encode(b"x").unwrap(), b"x");
+        // `may_create` n'a de sens que si le chiffrement est exigé.
+        set_required(false, true);
+        assert!(!MAY_CREATE.load(Ordering::SeqCst));
+        reset();
+    }
+
+    /// Avec un trousseau (dbus-run-session + gnome-keyring) : bonne clé enregistrée, mauvaise
+    /// clé refusée sans toucher au trousseau. Sans trousseau : la vérification par la sonde est
+    /// passée et seule l'écriture dans le trousseau échoue.
+    #[test]
+    fn recovery_key_import_against_keychain() {
+        let _g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        reset();
+        let good = [5u8; 32];
+        let sealed = seal(b"{}", &good).unwrap();
+        if !keychain_available() {
+            let err = import_key(&encode_key(&good), Some(sealed.as_slice())).unwrap_err();
+            assert!(err.contains("Trousseau"), "{err}");
+            assert!(KEY.lock().unwrap().is_none());
+            reset();
+            return;
+        }
+        import_key(&encode_key(&good), Some(sealed.as_slice())).unwrap();
+        *KEY.lock().unwrap() = None;
+        assert_eq!(key(false).unwrap(), Some(good));
+        // Mauvaise clé : refusée, le trousseau garde la bonne.
+        assert!(import_key(&encode_key(&[6u8; 32]), Some(sealed.as_slice())).is_err());
+        *KEY.lock().unwrap() = None;
+        assert_eq!(key(false).unwrap(), Some(good));
+        // Aucune donnée chiffrée : n'importe quelle clé bien formée remplace l'ancienne.
+        import_key(&encode_key(&[7u8; 32]), None).unwrap();
+        *KEY.lock().unwrap() = None;
+        assert_eq!(key(false).unwrap(), Some([7u8; 32]));
+        entry().unwrap().delete_credential().unwrap();
+        reset();
+    }
 }
