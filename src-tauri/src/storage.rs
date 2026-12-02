@@ -888,6 +888,9 @@ fn disable_restored_mcp(bytes: &[u8]) -> Option<Vec<u8>> {
 /// réglages (assainis), serveurs SSH et MCP (désactivés) seulement si `with_settings`.
 /// Les dossiers de projet autorisés ne sont jamais restaurés.
 pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_settings: bool) -> R<ImportReport> {
+    // Conversations, index et journal de consommation réécrits : sérialisé avec les agents en cours.
+    // Rien de ce qui suit ne reprend le verrou (load_settings, write_secret, write_atomic).
+    let _lock = lock_storage();
     let mut report = ImportReport::default();
     let local = load_settings(app)?;
     for (rel, bytes) in entries {
