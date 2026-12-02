@@ -394,10 +394,23 @@ async fn e2ee_session(app: &AppHandle, base: &str, key: &str, model: &str) -> Cm
     }
     let nonce = e2ee::nonce();
     let v = venice::attestation(base, key, model, &e2ee::nonce_hex(&nonce)).await?;
-    let (model_key, attestation) = e2ee::verify_attestation(&v, &nonce, model)?;
+    let (model_key, attestation) = verify_enclave(&v, &nonce, model).await?;
     let session = Arc::new(e2ee::Session::new(model_key, attestation));
     sessions.0.lock().unwrap().insert(model.to_owned(), session.clone());
     Ok(session)
+}
+
+/// Attestation de l'enclave : vérification DCAP locale du quote avec la collatérale Intel.
+async fn verify_enclave(v: &serde_json::Value, nonce: &[u8; 32], model: &str) -> CmdResult<(k256::PublicKey, e2ee::Attestation)> {
+    // Builds de développement seulement : enclave simulée des tests E2E (quote non signé).
+    #[cfg(debug_assertions)]
+    if e2ee::insecure_dcap_bypass() {
+        return e2ee::verify_attestation(v, nonce, model, e2ee::QuoteCheck::InsecureUnverified);
+    }
+    let quote = e2ee::attestation_quote(v)?;
+    let collateral = venice::tdx_collateral(&quote).await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+    e2ee::verify_attestation(v, nonce, model, e2ee::QuoteCheck::Dcap { collateral: &collateral, now })
 }
 
 #[tauri::command]

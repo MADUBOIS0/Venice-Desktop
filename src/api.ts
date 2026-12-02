@@ -136,6 +136,12 @@ export interface E2eeAttestation {
   debug: boolean;
   serverVerified: boolean | null;
   teeProvider: string | null;
+  /** Statut TCB de la vérification DCAP locale (null : enclave simulée des builds de dev). */
+  tcbStatus: string | null;
+  advisoryIds: string[];
+  /** Mesures de la TD (hex), non épinglées. */
+  mrTd: string;
+  rtmrs: string[];
 }
 
 export interface Character {

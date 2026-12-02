@@ -770,7 +770,7 @@ const DICT: Record<string, Entry> = {
   betaTag: { fr: "bêta", en: "beta" },
   privateModelDesc: { fr: "🔒 Privé : exécuté par Venice, aucune conservation des requêtes", en: "🔒 Private: run by Venice, no request retention" },
   anonymizedModelDesc: { fr: "◐ Anonymisé : modèle d'un fournisseur tiers, requêtes transmises sans votre identité", en: "◐ Anonymized: third-party model, requests forwarded without your identity" },
-  e2eeModelDesc: { fr: "🔐 Chiffré de bout en bout : seule l'enclave (TEE attestée) peut lire vos messages ; sans outils ni recherche web", en: "🔐 End-to-end encrypted: only the enclave (attested TEE) can read your messages; no tools or web search" },
+  e2eeModelDesc: { fr: "🔐 Chiffré de bout en bout : seule une enclave Intel TDX, dont l'attestation est vérifiée sur votre appareil avec les certificats d'Intel, peut lire vos messages (le logiciel exact qu'elle exécute n'est pas vérifié) ; sans outils ni recherche web", en: "🔐 End-to-end encrypted: only an Intel TDX enclave, whose attestation is verified on your device against Intel's certificates, can read your messages (the exact software it runs is not verified); no tools or web search" },
   contextLabel: { fr: "Contexte :", en: "Context:" },
   tokensWord: { fr: "tokens", en: "tokens" },
   rateLabel: { fr: "Tarif :", en: "Rate:" },
