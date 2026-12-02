@@ -196,6 +196,7 @@ const DICT: Record<string, Entry> = {
   approveExec: { fr: "Exécuter cette commande ?", en: "Run this command?" },
   approveWrite: { fr: "Appliquer cette modification ?", en: "Apply this change?" },
   approveCall: { fr: "Autoriser cet appel ?", en: "Allow this call?" },
+  commandSuspicious: { fr: "Attention : cette commande est longue, sur plusieurs lignes ou contient de nombreux espaces ou des caractères invisibles. Lisez-la en entier avant d'autoriser.", en: "Warning: this command is long, spans several lines or contains many spaces or invisible characters. Read all of it before allowing." },
   approveNet: { fr: "Accéder à cette adresse web ? Les données incluses dans l'URL seront envoyées au site.", en: "Access this web address? Any data included in the URL will be sent to the site." },
   refuse: { fr: "Refuser", en: "Deny" },
   allow: { fr: "Autoriser", en: "Allow" },

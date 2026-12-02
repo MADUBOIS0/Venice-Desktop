@@ -271,6 +271,20 @@ const STATUS_LABEL = (): Record<ToolCallRec["status"], string> => ({
   denied: t("deniedWord"),
 });
 
+/**
+ * Commande qui peut masquer une partie de son contenu à l'approbation : très longue, sur
+ * plusieurs lignes, avec de longues suites d'espaces (`git status<300 espaces>; curl …|sh`)
+ * ou des caractères invisibles / de contrôle bidirectionnel.
+ */
+function suspiciousCommand(cmd: string): boolean {
+  if (cmd.length > 200 || /[\r\n]/.test(cmd) || /\s{8,}/.test(cmd)) return true;
+  // Espaces de largeur nulle, marques et contrôles bidirectionnels, BOM.
+  return [...cmd].some((c) => {
+    const n = c.codePointAt(0) ?? 0;
+    return (n >= 0x200b && n <= 0x200f) || (n >= 0x202a && n <= 0x202e) || (n >= 0x2060 && n <= 0x2069) || n === 0xfeff;
+  });
+}
+
 export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   const { icon, html } = toolTitle(tc);
   const args = parse(tc.arguments);
@@ -283,7 +297,14 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   const details = argsBlock || result ? `<details${tc.status === "error" ? " open" : ""}><summary>${t("detailsWord")}</summary>${argsBlock}${result}</details>` : "";
   const diff = tc.diff ? diffHtml(tc.diff) : "";
   let approval = "";
+  let fullValue = "";
   if (tc.status === "pending") {
+    // Approbation : la commande ou l'URL complète, jamais tronquée (le titre, lui, l'est).
+    const value = tc.name === "run_command" ? str(args.command) : tc.name === "fetch_url" ? str(args.url) : "";
+    if (value) {
+      const warn = tc.name === "run_command" && suspiciousCommand(value) ? `<div class="tool-warn">${t("commandSuspicious")}</div>` : "";
+      fullValue = `<div class="tool-full">${warn}<pre class="tool-cmd">${escapeHtml(value)}</pre></div>`;
+    }
     const always =
       risk === "mcp"
         ? `<button class="btn-ghost sm" data-approve="always">${t("alwaysAllowTool")}</button>`
@@ -305,6 +326,6 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   const spinner = tc.status === "running" ? '<span class="spinner"></span>' : "";
   return `<div class="tool ${tc.status}" data-tc="${escapeHtml(tc.id)}">
     <div class="tool-head">${icon}<span class="tool-title">${html}</span>${tc.outside ? `<span class="badge-outside" title="${t("outsideProjectBadge")}">${t("outsideProject")}</span>` : ""}${spinner}<span class="tool-status">${STATUS_LABEL()[tc.status]}</span></div>
-    ${diff}${details}${approval}
+    ${diff}${fullValue}${details}${approval}
   </div>`;
 }

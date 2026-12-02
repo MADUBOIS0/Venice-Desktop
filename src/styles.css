@@ -470,6 +470,13 @@ code { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
   padding: 8px 12px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 .tool-approve span { font-weight: 500; }
+/* Approbation : commande ou URL complète, renvoyée à la ligne, jamais tronquée. */
+.tool-full { border-top: 1px solid var(--border); padding: 6px 12px; }
+.tool pre.tool-cmd { margin: 4px 0; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.tool-warn {
+  margin: 4px 0; padding: 6px 10px; border-radius: 8px; font-size: 12.5px; font-weight: 500; color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
 .btn-primary.sm { padding: 3px 12px; font-size: 13px; }
 pre.diff { margin: 0; border-top: 1px solid var(--border); border-radius: 0; max-height: 360px; white-space: pre; }
 pre.diff span { display: inline-block; min-width: 100%; }
