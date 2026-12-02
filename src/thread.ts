@@ -1,7 +1,7 @@
 // Fil de la conversation : accueil, rendu des messages, édition et régénération.
 import { INIT_AGENTS_PROMPT, toolCardHtml } from "./agent";
 import { api, type Citation, type Message, type Risk } from "./api";
-import { escapeHtml, renderMarkdown } from "./markdown";
+import { escapeHtml, renderMarkdown, safeImageSrc } from "./markdown";
 import { openSshDialog, workspaceLabel } from "./ssh-ui";
 import { findProject, openProjectDialog, projectChars } from "./projects-ui";
 import { el, FULL_PROJECT_CHARS, opts, state } from "./state";
@@ -96,13 +96,18 @@ function projectBanner(): string {
 }
 
 function messageHtml(m: Message, next: Message | undefined): string {
+  // Identifiants et images viennent du stockage ou d'imports : toujours échappés / validés.
+  const id = escapeHtml(String(m.id));
   if (m.role === "user" && m.auto) {
-    return `<div class="msg auto" data-id="${m.id}">↻ ${t("autoRetry")}</div>`;
+    return `<div class="msg auto" data-id="${id}">↻ ${t("autoRetry")}</div>`;
   }
   if (m.role === "user") {
-    const imgs = (m.images ?? []).map((src) => `<img src="${src}" alt="${t("attachedImage")}" />`).join("");
+    const imgs = (m.images ?? [])
+      .map((raw) => safeImageSrc(raw))
+      .map((src) => (src ? `<img src="${src}" alt="${t("attachedImage")}" />` : ""))
+      .join("");
     const files = (m.files ?? []).map((f) => `<span class="chip">${icons.file}${escapeHtml(f.name)}</span>`).join("");
-    return `<div class="msg user" data-id="${m.id}">
+    return `<div class="msg user" data-id="${id}">
       ${imgs || files ? `<div class="msg-attachments">${imgs}${files}</div>` : ""}
       <div class="bubble">${escapeHtml(m.content).replace(/\n/g, "<br>")}</div>
       ${branchNav(m)}
@@ -118,7 +123,12 @@ function messageHtml(m: Message, next: Message | undefined): string {
     : "";
   const tools = (m.toolCalls ?? []).map((tc) => toolCardHtml(tc, state.risks.get(tc.name) ?? guessRisk(tc.name))).join("");
   const generated = (m.generated ?? [])
-    .map((src, i) => `<figure class="gen-image"><img src="${src}" alt="${t("generatedImage")}" /><button class="icon-btn sm" data-save-image="${i}" title="${t("saveImage")}">${icons.download}</button></figure>`)
+    .map((raw, i) => {
+      const src = safeImageSrc(raw);
+      return src
+        ? `<figure class="gen-image"><img src="${src}" alt="${t("generatedImage")}" /><button class="icon-btn sm" data-save-image="${i}" title="${t("saveImage")}">${icons.download}</button></figure>`
+        : "";
+    })
     .join("");
   const body = m.content
     ? renderMarkdown(withCitationLinks(m.content, m.citations))
@@ -138,12 +148,12 @@ function messageHtml(m: Message, next: Message | undefined): string {
     : `<div class="msg-actions">
         ${m.generated?.length || m.media ? "" : `<button class="icon-btn sm" data-act="copy" title="${t("copy")}">${icons.copy}</button>`}
         ${canSpeak ? `<button class="icon-btn sm${speaking ? " on" : ""}" data-act="speak" title="${speaking ? t("stopReading") : t("readAloud")}">${speaking ? icons.stop : icons.speaker}</button>` : ""}
-        ${m.seed != null ? `<button class="icon-btn sm" data-act="seed" title="${t("reuseSeed")} ${m.seed} ${t("reuseSeedDesc")}">${icons.seed}</button>` : ""}
+        ${m.seed != null ? `<button class="icon-btn sm" data-act="seed" title="${t("reuseSeed")} ${escapeHtml(String(m.seed))} ${t("reuseSeedDesc")}">${icons.seed}</button>` : ""}
         ${!next && !isImageOp(m) ? `<button class="icon-btn sm" data-act="retry" title="${m.generated?.length ? t("generateAnother") : m.media ? t("generateAgain") : t("regenerate")}">${icons.retry}</button>` : ""}
         <span class="meta">${escapeHtml(meta)}</span>
       </div>`;
   const main = `${reasoning}${body ? `<div class="md">${body}</div>` : ""}${generated ? `<div class="gen-images">${generated}</div>` : ""}${m.media ? mediaHtml(m) : ""}${sourcesHtml(m.citations)}${tools ? `<div class="tools">${tools}</div>` : ""}${error}`;
-  return `<div class="msg assistant${streaming ? " streaming" : ""}" data-id="${m.id}">
+  return `<div class="msg assistant${streaming ? " streaming" : ""}" data-id="${id}">
     ${m.compare ? compareHtml(m, main, streaming) : main}${actions}
   </div>`;
 }
@@ -191,7 +201,7 @@ function mediaHtml(m: Message): string {
   }
   const player = media.kind === "video" ? `<video controls preload="metadata" src="${url}"></video>` : `<audio controls preload="metadata" src="${url}"></audio>`;
   const mb = (media.size / 1048576).toLocaleString(locale(), { maximumFractionDigits: 1 });
-  return `<div class="gen-media ${media.kind}">${player}<div class="row"><button class="btn-ghost sm" data-act="media-save">${icons.download} ${t("saveWord")}</button><span class="muted small">${mb} Mo · ${t("storedOnDevice")}</span></div></div>`;
+  return `<div class="gen-media ${media.kind === "video" ? "video" : "audio"}">${player}<div class="row"><button class="btn-ghost sm" data-act="media-save">${icons.download} ${t("saveWord")}</button><span class="muted small">${mb} Mo · ${t("storedOnDevice")}</span></div></div>`;
 }
 
 /** Lit le média (déchiffré par Rust) et l'expose à la WebView sous forme d'URL blob. */
@@ -274,7 +284,7 @@ export function rerenderMessage(m: Message, force = false) {
     if (!c) return dirty.clear();
     const stick = nearBottom();
     for (const msg of dirty) {
-      const node = el.messages.querySelector(`.msg[data-id="${msg.id}"]`);
+      const node = el.messages.querySelector(`.msg[data-id="${CSS.escape(String(msg.id))}"]`);
       const idx = c.messages.indexOf(msg);
       if (idx < 0) continue;
       if (!node) {
@@ -287,13 +297,13 @@ export function rerenderMessage(m: Message, force = false) {
         thread.insertAdjacentHTML("beforeend", messageHtml(msg, c.messages[idx + 1]));
         // Le message précédent perd ses actions de fin de tour.
         const prev = c.messages[idx - 1];
-        const prevNode = prev && el.messages.querySelector(`.msg[data-id="${prev.id}"]`);
+        const prevNode = prev && el.messages.querySelector(`.msg[data-id="${CSS.escape(String(prev.id))}"]`);
         if (prevNode) prevNode.outerHTML = messageHtml(prev, msg);
         continue;
       }
       const openDetails = [...node.querySelectorAll("details")].map((d) => d.open);
       node.outerHTML = messageHtml(msg, c.messages[idx + 1]);
-      const fresh = el.messages.querySelector(`.msg[data-id="${msg.id}"]`);
+      const fresh = el.messages.querySelector(`.msg[data-id="${CSS.escape(String(msg.id))}"]`);
       fresh?.querySelectorAll("details").forEach((d, i) => {
         if (openDetails[i] !== undefined) d.open = openDetails[i];
       });
@@ -310,6 +320,18 @@ export function rerenderMessage(m: Message, force = false) {
 
 el.messages.addEventListener("click", async (ev) => {
   const target = ev.target as HTMLElement;
+  // Contenu Markdown (texte du modèle) : aucun attribut de contrôle n'y est honoré
+  // (data-approve, data-act, data-ws…). Seul le bouton « Copier » des blocs de code,
+  // injecté par l'application après désinfection, y est actif.
+  const md = target.closest(".md");
+  if (md) {
+    const codeBtn = target.closest<HTMLElement>(".copy-code");
+    if (codeBtn && md.contains(codeBtn)) {
+      const code = codeBtn.closest(".code-block")?.querySelector("code")?.textContent ?? "";
+      return copy(code, codeBtn);
+    }
+    return;
+  }
   if (target.closest("[data-open-settings]")) return openSettings();
   if (target.closest("[data-pick-ws]")) return chooseWorkspace();
   if (target.closest("[data-ssh]")) return openSshDialog();
@@ -347,12 +369,6 @@ el.messages.addEventListener("click", async (ev) => {
     const m = state.current.messages.find((x) => x.id === zoomImg.closest<HTMLElement>(".msg")?.dataset.id);
     const transform = isVenice() ? (op: Parameters<typeof runTransform>[0], src: string, prompt?: string) => runTransform(op, src, prompt) : undefined;
     return openLightbox(zoomImg.src, m ? imageName(m) : "image", { transform });
-  }
-
-  const codeBtn = target.closest<HTMLElement>(".copy-code");
-  if (codeBtn) {
-    const code = codeBtn.closest(".code-block")?.querySelector("code")?.textContent ?? "";
-    return copy(code, codeBtn);
   }
 
   const actBtn = target.closest<HTMLElement>("[data-act]");

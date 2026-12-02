@@ -1,6 +1,6 @@
 // Pièces jointes du compositeur : images (redimensionnées localement), PDF et fichiers texte.
 import { api, type TextFile } from "./api";
-import { escapeHtml } from "./markdown";
+import { escapeHtml, safeImageSrc } from "./markdown";
 import { $, el, errMsg, state } from "./state";
 import { icons, toast } from "./ui";
 import { t } from "./i18n";
@@ -16,7 +16,13 @@ const MEDIA_RE = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|webm|mp4|mov|mkv)$/i;
 export function renderAttachments() {
   const { images, files } = state.pending;
   el.attachments.innerHTML =
-    images.map((src, i) => `<span class="att img"><img src="${src}" alt="" /><button type="button" data-rm="img:${i}" title="${t("removeWord")}">×</button></span>`).join("") +
+    images
+      .map((raw, i) => {
+        // Data URL validée avant interpolation (jamais de guillemets ni de balise injectés).
+        const src = safeImageSrc(raw);
+        return `<span class="att img">${src ? `<img src="${src}" alt="" />` : ""}<button type="button" data-rm="img:${i}" title="${t("removeWord")}">×</button></span>`;
+      })
+      .join("") +
     files.map((f, i) => `<span class="att chip">${icons.file}${escapeHtml(f.name)}<button type="button" data-rm="file:${i}" title="${t("removeWord")}">×</button></span>`).join("");
 }
 

@@ -1,6 +1,6 @@
 // Galerie : toutes les images générées, toutes conversations confondues.
 import { api, type GalleryItem } from "./api";
-import { escapeHtml } from "./markdown";
+import { escapeHtml, safeImageSrc } from "./markdown";
 import { $, errMsg } from "./state";
 import { openLightbox } from "./lightbox";
 import { openConversation } from "./sidebar";
@@ -15,12 +15,15 @@ const fileName = (g: GalleryItem) => g.prompt.replace(/[^\p{L}\p{N} _-]+/gu, " "
 
 function render() {
   const q = search.value.trim().toLowerCase();
-  const shown = items.map((g, i) => ({ g, i })).filter(({ g }) => !q || `${g.prompt} ${g.convTitle} ${g.model}`.toLowerCase().includes(q));
+  // Images lues dans le stockage (conversations importées comprises) : data URL validée.
+  const shown = items
+    .map((g, i) => ({ g, i, src: safeImageSrc(g.src) }))
+    .filter(({ g, src }) => src && (!q || `${g.prompt} ${g.convTitle} ${g.model}`.toLowerCase().includes(q)));
   grid.innerHTML = shown.length
     ? shown
         .map(
-          ({ g, i }) => `<button type="button" class="gallery-item" data-i="${i}" title="${escapeHtml(g.prompt)}">
-            <img src="${g.src}" alt="${escapeHtml(g.prompt.slice(0, 80))}" loading="lazy" />
+          ({ g, i, src }) => `<button type="button" class="gallery-item" data-i="${i}" title="${escapeHtml(g.prompt)}">
+            <img src="${src}" alt="${escapeHtml(g.prompt.slice(0, 80))}" loading="lazy" />
             <small>${escapeHtml(g.prompt || g.convTitle)}</small>
           </button>`,
         )
@@ -33,7 +36,7 @@ $("#gallery-close").addEventListener("click", () => dlg.close());
 grid.addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-i]");
   const g = b && items[Number(b.dataset.i)];
-  if (!g) return;
+  if (!g || !safeImageSrc(g.src)) return;
   openLightbox(g.src, fileName(g), {
     openConv: () => {
       dlg.close();
