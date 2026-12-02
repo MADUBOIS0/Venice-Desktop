@@ -318,6 +318,8 @@ fn media_dir(app: &AppHandle) -> R<PathBuf> {
 
 /// Média généré (vidéo, musique) : fichier à part, chiffré comme les conversations.
 pub fn save_media(app: &AppHandle, bytes: &[u8]) -> R<String> {
+    // Verrou global : pas d'écriture concurrente avec reseal_all (activation du chiffrement).
+    let _lock = lock_storage();
     let id = uuid::Uuid::new_v4().simple().to_string();
     write_secret(&media_dir(app)?.join(format!("{id}.bin")), bytes)?;
     Ok(id)
@@ -786,11 +788,13 @@ pub fn save_project(app: &AppHandle, p: &Project) -> R<()> {
     if size > MAX_PROJECT_CHARS {
         return Err(format!("Projet trop volumineux ({size} caractères, max {MAX_PROJECT_CHARS})"));
     }
+    let _lock = lock_storage();
     write_secret_json(&projects_dir(app)?.join(format!("{}.json", p.id)), p)
 }
 
 pub fn delete_project(app: &AppHandle, id: &str) -> R<()> {
     check_id(id)?;
+    let _lock = lock_storage();
     for ext in ["json", "emb"] {
         let path = projects_dir(app)?.join(format!("{id}.{ext}"));
         if path.exists() {
@@ -968,6 +972,7 @@ pub fn load_embeddings(app: &AppHandle, id: &str) -> Option<Vec<u8>> {
 
 pub fn save_embeddings(app: &AppHandle, id: &str, bytes: &[u8]) -> R<()> {
     check_id(id)?;
+    let _lock = lock_storage();
     write_secret(&projects_dir(app)?.join(format!("{id}.emb")), bytes)
 }
 
@@ -1000,6 +1005,7 @@ pub fn load_mcp_config(app: &AppHandle) -> String {
 }
 
 pub fn save_mcp_config(app: &AppHandle, text: &str) -> R<()> {
+    let _lock = lock_storage();
     write_secret(&mcp_path(app)?, text.as_bytes())
 }
 
