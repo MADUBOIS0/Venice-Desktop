@@ -1326,10 +1326,14 @@ pub async fn tdx_collateral(quote: &[u8]) -> Result<crate::e2ee::Collateral, Str
         .map(|b| format!("{b:02X}"))
         .collect();
     let ca = dcap_qvl::intel::quote_ca(&parsed).map_err(|e| format!("autorité PCK inconnue : {e:#}"))?.as_id_str();
+    // La chaîne PCK est propre à chaque machine (et dcap-qvl la préfère à celle du quote) :
+    // elle vient toujours du quote vérifié, jamais du cache, partagé par toutes les machines
+    // d'un même FMSPC.
+    let pck_certificate_chain = Some(String::from_utf8_lossy(parsed.inner_cert_data()).into_owned());
     let key = format!("{fmspc}/{ca}");
     if let Some((at, c)) = collateral_cache().lock().unwrap().get(&key) {
         if at.elapsed() < COLLATERAL_TTL {
-            return Ok(c.clone());
+            return Ok(crate::e2ee::Collateral { pck_certificate_chain, ..c.clone() });
         }
     }
     let client = client()?;
@@ -1351,7 +1355,7 @@ pub async fn tdx_collateral(quote: &[u8]) -> Result<crate::e2ee::Collateral, Str
         qe_identity_issuer_chain,
         qe_identity,
         qe_identity_signature,
-        pck_certificate_chain: Some(String::from_utf8_lossy(parsed.inner_cert_data()).into_owned()),
+        pck_certificate_chain,
     };
     collateral_cache().lock().unwrap().insert(key, (std::time::Instant::now(), collateral.clone()));
     Ok(collateral)
@@ -1758,6 +1762,31 @@ mod tests {
             let line = req.lines().next().unwrap();
             assert_eq!(line, format!("GET /api/v1/tee/attestation?model=e2ee-m&nonce={nh} HTTP/1.1"));
         }
+    }
+
+    /// Régression (#12) : la collatérale est mise en cache par FMSPC, mais la chaîne PCK est
+    /// propre à chaque machine. Une chaîne en cache venue d'une autre machine du même FMSPC
+    /// faisait refuser le quote suivant (« Signature is invalid for qe_report ») pendant 1 h.
+    #[tokio::test]
+    async fn cached_collateral_uses_the_quote_own_pck_chain() {
+        let v: Value = serde_json::from_str(include_str!("../fixtures/e2ee/venice-attestation.json")).unwrap();
+        let c: Value = serde_json::from_str(include_str!("../fixtures/e2ee/intel-collateral.json")).unwrap();
+        let mut collateral: crate::e2ee::Collateral = serde_json::from_value(c["collateral"].clone()).unwrap();
+        let now = c["now"].as_u64().unwrap();
+        let quote = crate::e2ee::attestation_quote(&v).unwrap();
+        let parsed = dcap_qvl::quote::Quote::parse(&quote).unwrap();
+        let own = String::from_utf8_lossy(parsed.inner_cert_data()).into_owned();
+        let fmspc: String = dcap_qvl::intel::quote_fmspc(&parsed).unwrap().iter().map(|b| format!("{b:02X}")).collect();
+        let ca = dcap_qvl::intel::quote_ca(&parsed).unwrap().as_id_str();
+        // Cache rempli par le quote d'une autre machine : chaîne PCK différente.
+        collateral.pck_certificate_chain = Some(collateral.pck_crl_issuer_chain.clone());
+        collateral_cache().lock().unwrap().insert(format!("{fmspc}/{ca}"), (std::time::Instant::now(), collateral));
+        // Hors réseau : la collatérale vient du cache, avec la chaîne du quote vérifié.
+        let got = tdx_collateral(&quote).await.unwrap();
+        assert_eq!(got.pck_certificate_chain.as_deref(), Some(own.as_str()));
+        let n: [u8; 32] = (0..32).map(|i| u8::from_str_radix(&v["nonce"].as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>().try_into().unwrap();
+        let model = v["model"].as_str().unwrap();
+        crate::e2ee::verify_attestation(&v, &n, model, crate::e2ee::QuoteCheck::Dcap { collateral: &got, now }).unwrap();
     }
 
     /// Flux E2EE servi par `body` : (résultat de `chat_stream`, événements émis en JSON).
