@@ -257,6 +257,56 @@ fn root(ctx: &ToolContext, approved: &[String], hosts: &[SshHost]) -> R<Target> 
     crate::target::resolve(ws, approved, hosts)
 }
 
+/// Outils qui opèrent dans le dossier de projet (mode Code).
+const WORKSPACE_TOOLS: [&str; 9] =
+    ["list_files", "read_file", "search_files", "write_file", "edit_file", "run_command", "git_status", "git_diff", "git_log"];
+
+/// Le backend n'exécute que les outils réellement activés pour la conversation, même si
+/// l'interface (ou un modèle) en appelle un autre.
+fn check_enabled(ctx: &ToolContext, name: &str) -> R<()> {
+    match name {
+        "web_search" | "fetch_url" if !ctx.web => Err(format!("Outil {name} refusé : la recherche web est désactivée pour cette conversation")),
+        n if WORKSPACE_TOOLS.contains(&n) && ctx.workspace.is_none() => {
+            Err(format!("Outil {n} refusé : aucun dossier de projet n'est associé à cette conversation"))
+        }
+        "search_project_files" if ctx.project.is_none() => {
+            Err("Outil search_project_files refusé : aucun projet volumineux n'est associé à cette conversation".into())
+        }
+        n if n.starts_with("mcp_") && !ctx.mcp => Err(format!("Outil {n} refusé : les serveurs MCP sont désactivés pour cette conversation")),
+        _ => Ok(()),
+    }
+}
+
+const GIT_WRITE_REFUSED: &str = "Écriture refusée : le dossier .git est protégé";
+
+/// Le chemin traverse-t-il un élément `.git` ? Insensible à la casse, séparateurs `/` et `\`,
+/// en ignorant les espaces et points finaux (ignorés par Windows), les flux NTFS
+/// (`.git::$INDEX_ALLOCATION`) et le nom court Windows `GIT~1`.
+fn has_git_component(path: &str) -> bool {
+    path.trim().split(['/', '\\']).any(|c| {
+        let c = c.split(':').next().unwrap_or("").trim().trim_end_matches(['.', ' ']);
+        c.eq_ignore_ascii_case(".git") || c.eq_ignore_ascii_case("git~1")
+    })
+}
+
+/// Écritures dans `.git` refusées : `.git/config` (core.fsmonitor, core.hooksPath…) ou
+/// `.git/hooks/*` feraient exécuter du code au prochain appel à git, sans approbation « exec ».
+/// En local, le chemin réel (liens symboliques résolus) est aussi vérifié.
+fn guard_git_write(t: &Target, path: &str) -> R<()> {
+    let real = match t {
+        Target::Local(root) => crate::workspace::resolve(root, path).ok().map(|resolved| {
+            // Seule la partie sous la racine compte : le projet lui-même peut se trouver n'importe où.
+            let base = root.canonicalize().unwrap_or_else(|_| root.clone());
+            resolved.strip_prefix(&base).unwrap_or(resolved.as_path()).display().to_string()
+        }),
+        Target::Remote { .. } => None,
+    };
+    if has_git_component(path) || real.as_deref().is_some_and(has_git_component) {
+        return Err(GIT_WRITE_REFUSED.into());
+    }
+    Ok(())
+}
+
 /// Outils dont l'argument `path` désigne un fichier ou un dossier.
 const PATH_TOOLS: [&str; 5] = ["list_files", "read_file", "search_files", "write_file", "edit_file"];
 
@@ -294,10 +344,12 @@ pub async fn preview(ctx: &ToolContext, approved: &[String], hosts: &[SshHost], 
     match name {
         "write_file" => {
             let (t, path) = target_for(ctx, approved, hosts, s(&args, "path")?)?;
+            guard_git_write(&t, &path)?;
             Ok(Some(t.preview_write(&path, s(&args, "content")?).await?))
         }
         "edit_file" => {
             let (t, path) = target_for(ctx, approved, hosts, s(&args, "path")?)?;
+            guard_git_write(&t, &path)?;
             Ok(Some(t.preview_edit(&path, s(&args, "old_string")?, s(&args, "new_string")?, flag(&args, "replace_all")).await?))
         }
         _ => Ok(None),
@@ -323,6 +375,7 @@ pub async fn run(ctx: &ToolContext, env: RunEnv<'_>, name: &str, arguments: &str
 }
 
 async fn run_inner(ctx: &ToolContext, env: RunEnv<'_>, name: &str, arguments: &str) -> R<ToolOutput> {
+    check_enabled(ctx, name)?;
     let args = parse_args(arguments)?;
     let text = |content: String| ToolOutput { content, ..Default::default() };
     let target = || root(ctx, env.approved, env.hosts);
@@ -353,11 +406,13 @@ async fn run_inner(ctx: &ToolContext, env: RunEnv<'_>, name: &str, arguments: &s
         }
         "write_file" => {
             let (t, path) = target_at(s(&args, "path")?)?;
+            guard_git_write(&t, &path)?;
             let (msg, diff) = t.write_file(&path, s(&args, "content")?).await?;
             Ok(ToolOutput { content: msg, is_error: false, diff: Some(diff) })
         }
         "edit_file" => {
             let (t, path) = target_at(s(&args, "path")?)?;
+            guard_git_write(&t, &path)?;
             let (msg, diff) = t.edit_file(&path, s(&args, "old_string")?, s(&args, "new_string")?, flag(&args, "replace_all")).await?;
             Ok(ToolOutput { content: msg, is_error: false, diff: Some(diff) })
         }
@@ -394,5 +449,77 @@ async fn run_inner(ctx: &ToolContext, env: RunEnv<'_>, name: &str, arguments: &s
             Ok(ToolOutput { content, is_error, diff: None })
         }
         other => Err(format!("Outil inconnu : {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("md-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(d.join(".git").join("hooks")).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        d
+    }
+
+    #[test]
+    fn git_components_are_detected() {
+        for p in [
+            ".git",
+            ".git/config",
+            "./.git/hooks/pre-commit",
+            "sub/.git/config",
+            ".GIT/config",
+            r".Git\hooks\post-checkout",
+            "  .git/config  ",
+            ".git./config",
+            ".git /config",
+            ".git::$INDEX_ALLOCATION/config",
+            "GIT~1/config",
+            "/home/u/repo/.git/config",
+            r"C:\repo\.git\config",
+        ] {
+            assert!(has_git_component(p), "{p} devrait être refusé");
+        }
+        for p in ["src/main.rs", ".gitignore", ".gitattributes", ".github/workflows/ci.yml", "git/config", "a.git/b", "docs/.gitkeep"] {
+            assert!(!has_git_component(p), "{p} devrait être accepté");
+        }
+    }
+
+    #[test]
+    fn writes_into_git_are_refused() {
+        let d = tmp();
+        let t = Target::Local(d.clone());
+        assert_eq!(guard_git_write(&t, ".git/config"), Err(GIT_WRITE_REFUSED.to_string()));
+        assert_eq!(guard_git_write(&t, "src/../.git/hooks/pre-commit"), Err(GIT_WRITE_REFUSED.to_string()));
+        assert_eq!(guard_git_write(&t, ".GIT/HOOKS/pre-push"), Err(GIT_WRITE_REFUSED.to_string()));
+        assert!(guard_git_write(&t, "src/main.rs").is_ok());
+        assert!(guard_git_write(&t, ".gitignore").is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_into_git_is_refused() {
+        let d = tmp();
+        std::os::unix::fs::symlink(d.join(".git").join("hooks"), d.join("crochets")).unwrap();
+        let t = Target::Local(d.clone());
+        assert_eq!(guard_git_write(&t, "crochets/pre-commit"), Err(GIT_WRITE_REFUSED.to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn disabled_features_are_refused() {
+        let names = ["web_search", "fetch_url", "read_file", "write_file", "run_command", "git_log", "mcp_srv_outil", "search_project_files"];
+        let off = ToolContext::default();
+        for name in names {
+            assert!(check_enabled(&off, name).is_err(), "{name} devrait être refusé");
+        }
+        let on = ToolContext { workspace: Some("/srv/app".into()), web: true, mcp: true, project: Some("p".into()), ..Default::default() };
+        for name in names {
+            assert!(check_enabled(&on, name).is_ok(), "{name} devrait être accepté");
+        }
     }
 }
