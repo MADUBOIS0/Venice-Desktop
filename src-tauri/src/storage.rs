@@ -289,8 +289,18 @@ impl From<&Conversation> for ConversationSummary {
     }
 }
 
+/// Dossier de l'application, créé si besoin ; sous Unix, réservé à l'utilisateur (0700),
+/// y compris s'il avait été créé plus ouvert par une version précédente.
 fn ensure_dir(p: PathBuf) -> R<PathBuf> {
     fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&p).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            // Échec ignoré (système de fichiers sans droits Unix) : ne jamais bloquer l'application.
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+        }
+    }
     Ok(p)
 }
 
@@ -339,9 +349,10 @@ fn settings_path(app: &AppHandle) -> R<PathBuf> {
 /// Écriture atomique (fichier temporaire + rename) pour ne jamais corrompre l'historique.
 /// Le fichier temporaire porte un nom unique dans le même dossier : `<id>.json` et `<id>.emb`
 /// (ou deux écritures concurrentes du même fichier) ne partagent jamais le même temporaire.
+/// Sous Unix, le fichier est créé lisible par l'utilisateur seul (0600).
 fn write_atomic(path: &Path, bytes: &[u8]) -> R<()> {
     let tmp = temp_path(path);
-    if let Err(e) = fs::write(&tmp, bytes) {
+    if let Err(e) = write_private(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {e}", tmp.display()));
     }
@@ -349,6 +360,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> R<()> {
         let _ = fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
     })
+}
+
+/// Crée un nouveau fichier (jamais un fichier existant ni un lien) ; 0600 sous Unix.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    std::io::Write::write_all(&mut opts.open(path)?, bytes)
 }
 
 fn temp_path(path: &Path) -> PathBuf {
@@ -1091,6 +1114,24 @@ mod tests {
         assert_eq!(v["mcpServers"]["b"]["disabled"], true);
         assert_eq!(v["mcpServers"]["a"]["command"], "sh");
         assert!(disable_restored_mcp(b"{").is_none());
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_restricts() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-storage-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let file = dir.join("a.json");
+        write_atomic(&file, b"1").unwrap();
+        write_atomic(&file, b"2").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"2");
+        // Aucun temporaire laissé derrière.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
