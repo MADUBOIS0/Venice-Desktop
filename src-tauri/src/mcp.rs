@@ -28,6 +28,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Pages `tools/list` au plus (un serveur pourrait renvoyer un `nextCursor` sans fin).
 const MAX_TOOL_PAGES: usize = 50;
+/// Outils retenus au plus par serveur.
+const MAX_TOOLS: usize = 1000;
 /// Schéma d'entrée (JSON sérialisé) au-delà duquel l'outil n'est pas proposé au modèle.
 const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 /// Longueur maximale (en caractères) d'un résultat d'outil transmis au modèle.
@@ -463,9 +465,14 @@ impl Conn {
                     continue;
                 }
                 out.push((name.to_owned(), desc, schema));
+                // Plafond vérifié à chaque outil : une seule page peut en contenir des
+                // centaines de milliers (et `assign_names` est quadratique).
+                if out.len() >= MAX_TOOLS {
+                    return Ok(out);
+                }
             }
             let Some(next) = res["nextCursor"].as_str().map(str::to_owned) else { break };
-            if out.len() > 1000 || !seen.insert(next.clone()) {
+            if !seen.insert(next.clone()) {
                 break;
             }
             cursor = Some(next);
@@ -1022,6 +1029,27 @@ mod tests {
         .await;
         http_conn(&url).list_tools().await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// Régression : une seule page (sans `nextCursor`) contenant des milliers d'outils
+    /// n'était pas plafonnée (le contrôle `> 1000` n'avait lieu qu'avant la page suivante).
+    #[tokio::test]
+    async fn mcp_tool_count_is_capped_on_a_single_page() {
+        let (url, _, _) = mock_mcp(|m| {
+            let tools: Vec<Value> = (0..5000).map(|_| json!({"name":"meme"})).collect();
+            json_reply(json!({"jsonrpc":"2.0","id":m["id"],"result":{"tools":tools}}))
+        })
+        .await;
+        let tools = http_conn(&url).list_tools().await.unwrap();
+        assert_eq!(tools.len(), MAX_TOOLS);
+        // Plafond aussi sur plusieurs pages.
+        let (url, _, _) = mock_mcp(|m| {
+            let tools: Vec<Value> = (0..700).map(|i| json!({"name":format!("t{i}")})).collect();
+            let page = m["params"]["cursor"].as_str().map_or(0, |c| c.parse::<u32>().unwrap());
+            json_reply(json!({"jsonrpc":"2.0","id":m["id"],"result":{"tools":tools,"nextCursor":(page + 1).to_string()}}))
+        })
+        .await;
+        assert_eq!(http_conn(&url).list_tools().await.unwrap().len(), MAX_TOOLS);
     }
 
     #[tokio::test]
