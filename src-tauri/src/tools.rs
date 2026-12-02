@@ -35,7 +35,9 @@ pub struct ToolContext {
 #[derive(Serialize)]
 pub struct ToolDef {
     pub definition: Value,
-    /// read | write | exec | mcp
+    /// read | write | exec | net | mcp
+    /// `net` : requête vers une URL arbitraire choisie par le modèle (fuite de données possible) ;
+    /// l'interface demande l'approbation quand la conversation a accès à un dossier de projet.
     pub risk: &'static str,
 }
 
@@ -85,7 +87,7 @@ pub fn definitions(ctx: &ToolContext, mcp: &McpManager, shell: &crate::shell::Sh
     }
     if ctx.web {
         out.push(ToolDef {
-            risk: "read",
+            risk: "net",
             definition: func(
                 "fetch_url",
                 "Télécharge une page web publique et renvoie son texte. Utile pour lire en détail un résultat de recherche ou une URL donnée par l'utilisateur.",

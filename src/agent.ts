@@ -167,8 +167,11 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
  * Faut-il demander à l'utilisateur avant d'exécuter cet appel ?
  * `outside` : le chemin sort du dossier de projet (accès système) — écritures toujours approuvées
  * (sauf mode Autonome), lectures approuvées en mode « Tout demander ».
+ * `workspace` : la conversation a accès à un dossier de projet (local ou SSH). Une requête réseau
+ * (`net`, fetch_url) pourrait alors exfiltrer des fichiers lus (injection de prompt) : elle est
+ * approuvée, sauf mode Autonome. Sans dossier (chat simple), elle reste libre.
  */
-export function needsApproval(risk: Risk, name: string, mode: PermissionMode, settings: Settings, outside = false): boolean {
+export function needsApproval(risk: Risk, name: string, mode: PermissionMode, settings: Settings, outside = false, workspace = false): boolean {
   if (mode === "auto") return false;
   if (outside && (risk === "write" || (risk === "read" && mode === "ask"))) return true;
   switch (risk) {
@@ -178,6 +181,8 @@ export function needsApproval(risk: Risk, name: string, mode: PermissionMode, se
       return mode === "ask";
     case "exec":
       return true;
+    case "net":
+      return workspace;
     case "mcp":
       return !settings.mcpAlwaysAllow.includes(name);
   }
@@ -287,7 +292,7 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
           : "";
     const question = tc.outside
       ? `${risk === "write" ? t("modifyWord") : t("readWord")} <strong>${t("outsideProject")}</strong> : ${code(tc.outside, 200)} ?`
-      : risk === "exec" ? t("approveExec") : risk === "write" ? t("approveWrite") : t("approveCall");
+      : risk === "exec" ? t("approveExec") : risk === "write" ? t("approveWrite") : risk === "net" ? t("approveNet") : t("approveCall");
     approval = `<div class="tool-approve${tc.outside ? " outside" : ""}">
       <span>${question}</span>
       <span class="row">
