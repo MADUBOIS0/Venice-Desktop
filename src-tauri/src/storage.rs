@@ -191,7 +191,9 @@ impl Default for Settings {
             command_timeout: 120,
             mcp_always_allow: Vec::new(),
             max_steps: 100,
-            default_permission: "auto".into(),
+            // Sécurité : écritures dans le projet auto-approuvées, commandes et écritures hors
+            // projet soumises à approbation (pas d'exécution sans clic via une injection de prompt).
+            default_permission: "acceptEdits".into(),
             auto_continue: true,
             auto_compact_percent: 80,
             check_updates: true,
@@ -934,7 +936,7 @@ mod tests {
         // Valeurs par défaut respectueuses de la vie privée.
         assert!(s.encrypt_data && s.private_only && s.image_safe_mode && !s.venice_system_prompt);
         assert_eq!(s.base_url, crate::venice::DEFAULT_BASE_URL);
-        assert_eq!(s.default_permission, "auto");
+        assert_eq!(s.default_permission, "acceptEdits");
     }
 
     #[test]

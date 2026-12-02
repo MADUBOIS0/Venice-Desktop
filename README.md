@@ -89,7 +89,7 @@ Microphone button (`Ctrl/⌘+Shift+D`, `Esc` to cancel): native microphone captu
 A Claude Code-style agent works in a folder on your machine or an SSH server, with a tool-calling model (by default the one Venice recommends for code):
 - Tools: `list_files`, `read_file`, `search_files` (regex, respects `.gitignore`), `edit_file` (exact replacement), `write_file`, `run_command`, `git_status`, `git_diff`, `git_log`
 - **Colored diff** before each change, per-command approval
-- Three permission levels per session: **Ask every time**, **Auto edits**, **Autonomous** (default, adjustable in Settings → Code)
+- Three permission levels per session: **Ask every time**, **Auto edits** (default, adjustable in Settings → Code), **Autonomous**
 - **System access** ("System" button, off by default): files outside the project via absolute path (`/etc/fail2ban/jail.local`…), each write submitted for approval with its diff (except in Autonomous)
 - Access **confined to the chosen folder** (`..`, absolute paths and symlinks pointing outside are refused)
 - **Instruction files**: `AGENTS.md` (open standard), `VENICE.md` or `CLAUDE.md` at the root are read automatically on every task, locally and over SSH. If there are none, the agent can generate one
