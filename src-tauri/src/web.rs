@@ -309,4 +309,182 @@ mod tests {
             Err(err) => assert!(err.to_string().contains("privée"), "{err}"),
         }
     }
+
+    // ---------------------------------------------------------------- serveurs locaux
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serveur HTTP local qui renvoie toujours `reply` ; compte les connexions et
+    /// conserve l'en-tête de chaque requête reçue.
+    async fn local_server(reply: String) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let (h, hd) = (hits.clone(), heads.clone());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                hd.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (port, hits, heads)
+    }
+
+    const OK_PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret";
+
+    #[test]
+    fn embedded_ipv4_forms_are_blocked() {
+        for ip in [
+            "::ffff:7f00:1",          // IPv4 mappée, forme hexadécimale
+            "::ffff:169.254.169.254", // métadonnées cloud
+            "::7f00:1",               // IPv4 compatible
+            "64:ff9b::7f00:1",        // NAT64
+            "2002:7f00:1::",          // 6to4 vers 127.0.0.1
+            "2002:a9fe:a9fe::1",      // 6to4 vers 169.254.169.254
+            "::ffff:0.0.0.0",
+            "::ffff:100.64.0.1",      // CGNAT
+            "::ffff:224.0.0.1",       // multidiffusion
+            "fe80::1",
+            "febf::1",                // fin de fe80::/10
+            "fc00::1",
+            "fdff:ffff::1",
+            "ff0e::1",
+        ] {
+            assert!(is_private(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn obfuscated_private_urls_are_refused() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://2130706433/",    // décimal
+            "http://0177.0.0.1/",    // octal
+            "http://0x7f.1/",        // hexadécimal abrégé
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://0.0.0.0/",
+            "http://0/",
+            "http://[::]/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://[ff02::1]/",
+            "http://example.com@127.0.0.1/", // userinfo : l'hôte réel est 127.0.0.1
+            "http://user:pw@127.0.0.1:8080/",
+            "https://127.0.0.1:443/",
+            "http://10.0.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://224.0.0.1/",
+            "http://LOCALHOST/",
+            "http://localhost./", // point final
+        ] {
+            let err = fetch_url(url, 1000).await.unwrap_err();
+            assert!(err.contains("privée") || err.contains("Résolution DNS impossible"), "{url} : {err}");
+        }
+        // *.localhost : soit non résolu, soit résolu en local ; jamais téléchargé.
+        assert!(fetch_url("http://foo.localhost/", 1000).await.is_err());
+        assert!(fetch_url("http://foo.localhost./", 1000).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn real_local_server_is_never_contacted() {
+        let (port, hits, _) = local_server(OK_PAGE.into()).await;
+        for url in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://localhost:{port}/"),
+            format!("http://2130706433:{port}/"),
+            format!("http://0x7f.1:{port}/"),
+            format!("http://0177.0.0.1:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            format!("http://evil.example@127.0.0.1:{port}/"),
+            format!("http://0.0.0.0:{port}/"),
+        ] {
+            assert!(fetch_url(&url, 1000).await.is_err(), "{url}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Le client de `fetch_url` filtre à la connexion (résolveur) : même sans passer par
+    /// `check_public`, un nom résolu en adresse locale n'est pas joint. C'est ce qui empêche
+    /// le DNS rebinding (réponse publique à la vérification, privée à la connexion).
+    #[tokio::test]
+    async fn client_resolver_blocks_private_names_at_connect_time() {
+        let (port, hits, _) = local_server(OK_PAGE.into()).await;
+        let c = client().unwrap();
+        let err = c.get(format!("http://localhost:{port}/")).send().await.unwrap_err();
+        assert!(format!("{err:?}").contains("privée"), "{err:?}");
+        assert!(c.get(format!("http://localhost.:{port}/")).send().await.is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Redirections : le client ne les suit pas lui-même et chaque destination est
+    /// revérifiée (par `check_public` puis par le résolveur).
+    #[tokio::test]
+    async fn redirects_to_private_addresses_are_refused() {
+        let (target, target_hits, _) = local_server(OK_PAGE.into()).await;
+        for loc in [
+            format!("http://127.0.0.1:{target}/"),
+            format!("http://localhost:{target}/"),
+            format!("http://[::ffff:7f00:1]:{target}/"),
+            format!("http://2130706433:{target}/"),
+            "file:///etc/passwd".to_string(),
+        ] {
+            let (first, _, _) =
+                local_server(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+            // Premier saut joint par IP littérale : seul `check_public` l'aurait refusé.
+            let start = reqwest::Url::parse(&format!("http://127.0.0.1:{first}/")).unwrap();
+            let resp = client().unwrap().get(start.clone()).send().await.unwrap();
+            assert_eq!(resp.status(), 302, "redirection suivie automatiquement");
+            let next = start.join(resp.headers()[reqwest::header::LOCATION].to_str().unwrap()).unwrap();
+            assert!(check_public(&next).await.is_err(), "{next}");
+            if next.host_str() == Some("localhost") {
+                assert!(client().unwrap().get(next).send().await.is_err());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn non_http_schemes_are_refused() {
+        for url in ["file:///etc/passwd", "ftp://ftp.example.com/x", "gopher://127.0.0.1:70/_x", "data:text/plain,hi", "javascript:alert(1)", "ws://example.com/"] {
+            let err = fetch_url(url, 1000).await.unwrap_err();
+            assert!(err.contains("http(s)") || err.contains("URL invalide"), "{url} : {err}");
+        }
+    }
+
+    /// Aucun identifiant (clé d'API Venice, cookie…) n'est envoyé aux pages lues.
+    #[tokio::test]
+    async fn fetch_client_sends_no_credentials() {
+        let (port, _, heads) = local_server(OK_PAGE.into()).await;
+        // IP littérale : contourne le résolveur pour observer la requête envoyée.
+        let resp = client().unwrap().get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "secret");
+        let head = heads.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(!head.contains("authorization"), "{head}");
+        assert!(!head.contains("cookie"), "{head}");
+        assert!(!head.contains("venice-desktop/") && head.contains("user-agent: mozilla/5.0 (compatible; venicedesktop)"), "{head}");
+    }
 }
