@@ -5,7 +5,7 @@
 //! Configuration au format de Claude Desktop :
 //! `{"mcpServers": {"nom": {"command": "npx", "args": [...], "env": {...}} | {"url": "...", "headers": {...}}}}`
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -24,6 +24,14 @@ const MODERN_VERSION: &str = "2026-07-28";
 const LEGACY_VERSION: &str = "2025-11-25";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Taille maximale d'une réponse HTTP (JSON ou flux SSE) d'un serveur MCP.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Pages `tools/list` au plus (un serveur pourrait renvoyer un `nextCursor` sans fin).
+const MAX_TOOL_PAGES: usize = 50;
+/// Schéma d'entrée (JSON sérialisé) au-delà duquel l'outil n'est pas proposé au modèle.
+const MAX_SCHEMA_BYTES: usize = 16 * 1024;
+/// Longueur maximale (en caractères) d'un résultat d'outil transmis au modèle.
+const MAX_RESULT_CHARS: usize = 100_000;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -160,22 +168,95 @@ fn header_value(s: &str) -> String {
     }
 }
 
-fn parse_sse_for_id(body: &str, id: u64) -> Option<Value> {
-    let mut data = String::new();
-    for line in body.lines().chain(std::iter::once("")) {
-        if let Some(d) = line.strip_prefix("data:") {
-            data.push_str(d.trim_start());
-            data.push('\n');
-        } else if line.is_empty() && !data.is_empty() {
-            if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                if v["id"].as_u64() == Some(id) {
-                    return Some(v);
-                }
+/// Analyse incrémentale d'un flux SSE : chaque morceau n'est lu qu'une fois, seule la
+/// ligne en cours et les données de l'événement en cours sont conservées.
+#[derive(Default)]
+struct SseParser {
+    /// Ligne incomplète (octets : un caractère UTF-8 peut être coupé entre deux morceaux).
+    line: Vec<u8>,
+    /// Champs `data:` de l'événement en cours.
+    data: String,
+}
+
+impl SseParser {
+    /// Ajoute un morceau du flux ; renvoie la réponse JSON-RPC d'identifiant `id` dès
+    /// qu'un événement complet la contient.
+    fn feed(&mut self, chunk: &[u8], id: u64) -> Option<Value> {
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            self.line.extend_from_slice(&rest[..pos]);
+            rest = &rest[pos + 1..];
+            let line = std::mem::take(&mut self.line);
+            if let Some(v) = self.end_line(&line, id) {
+                return Some(v);
             }
-            data.clear();
         }
+        self.line.extend_from_slice(rest);
+        None
     }
-    None
+
+    /// Fin du flux : la dernière ligne et le dernier événement peuvent être sans terminaison.
+    fn finish(&mut self, id: u64) -> Option<Value> {
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            if let Some(v) = self.end_line(&line, id) {
+                return Some(v);
+            }
+        }
+        self.dispatch(id)
+    }
+
+    fn end_line(&mut self, line: &[u8], id: u64) -> Option<Value> {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return self.dispatch(id);
+        }
+        if let Some(d) = line.strip_prefix(b"data:") {
+            self.data.push_str(String::from_utf8_lossy(d).trim_start());
+            self.data.push('\n');
+        }
+        None
+    }
+
+    /// Ligne vide : fin de l'événement en cours.
+    fn dispatch(&mut self, id: u64) -> Option<Value> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let data = std::mem::take(&mut self.data);
+        serde_json::from_str::<Value>(data.trim()).ok().filter(|v| v["id"].as_u64() == Some(id))
+    }
+}
+
+fn too_large() -> String {
+    format!("Réponse du serveur MCP trop volumineuse (plus de {} Mo)", MAX_BODY_BYTES / (1024 * 1024))
+}
+
+/// Corps d'une réponse JSON, limité à `MAX_BODY_BYTES`.
+async fn read_body_capped(resp: reqwest::Response) -> R<String> {
+    if resp.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Tronque `s` à `max` caractères (sans couper un caractère UTF-8) avec une note.
+fn truncate_chars(mut s: String, max: usize) -> String {
+    if let Some((cut, _)) = s.char_indices().nth(max) {
+        let total = s.chars().count();
+        s.truncate(cut);
+        s.push_str(&format!("\n\n[… résultat tronqué : {max} caractères affichés sur {total}]"));
+    }
+    s
 }
 
 impl Conn {
@@ -231,6 +312,20 @@ impl Conn {
                     req = req.header(k, v);
                 }
                 let resp = req.json(msg).send().await.map_err(|e| format!("Connexion impossible : {e}"))?;
+                // Redirections refusées (client sans suivi) : elles transmettraient les en-têtes
+                // d'authentification configurés à un autre hôte, éventuellement en clair ou local.
+                if resp.status().is_redirection() {
+                    let dest = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|l| l.to_str().ok())
+                        .map(|l| format!(" vers {}", l.chars().take(200).collect::<String>()))
+                        .unwrap_or_default();
+                    return Err(CallError::Other(format!(
+                        "Le serveur MCP a répondu par une redirection (HTTP {}){dest} : redirections refusées, indiquez l'URL finale dans la configuration",
+                        resp.status()
+                    )));
+                }
                 if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
                     *h.session_id.lock().unwrap() = Some(sid.to_owned());
                 }
@@ -242,18 +337,27 @@ impl Conn {
                     .is_some_and(|c| c.contains("text/event-stream"));
                 let Some(id) = id else { return Ok(None) };
                 let body = if is_sse {
-                    // Lecture du flux jusqu'à la réponse correspondant à notre requête.
-                    let mut buf = String::new();
+                    // Lecture du flux jusqu'à la réponse correspondant à notre requête,
+                    // analysée au fil de l'eau et limitée en taille.
+                    let mut parser = SseParser::default();
+                    let mut received = 0usize;
                     let mut stream = resp.bytes_stream();
                     while let Some(chunk) = stream.next().await {
-                        buf.push_str(&String::from_utf8_lossy(&chunk.map_err(|e| e.to_string())?));
-                        if let Some(v) = parse_sse_for_id(&buf, id) {
+                        let chunk = chunk.map_err(|e| e.to_string())?;
+                        received += chunk.len();
+                        if received > MAX_BODY_BYTES {
+                            return Err(CallError::Other(too_large()));
+                        }
+                        if let Some(v) = parser.feed(&chunk, id) {
                             return Ok(Some(v));
                         }
                     }
+                    if let Some(v) = parser.finish(id) {
+                        return Ok(Some(v));
+                    }
                     return Err(CallError::Other(format!("Flux SSE terminé sans réponse (HTTP {status})")));
                 } else {
-                    resp.text().await.map_err(|e| e.to_string())?
+                    read_body_capped(resp).await?
                 };
                 match serde_json::from_str::<Value>(&body) {
                     Ok(v) if v.get("result").is_some() || v.get("error").is_some() => Ok(Some(v)),
@@ -342,7 +446,9 @@ impl Conn {
     async fn list_tools(&self) -> R<Vec<(String, String, Value)>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        // Curseurs déjà vus : un serveur qui boucle sur le même curseur est arrêté net.
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_TOOL_PAGES {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
@@ -352,12 +458,17 @@ impl Conn {
                 let Some(name) = t["name"].as_str() else { continue };
                 let desc = t["description"].as_str().or(t["title"].as_str()).unwrap_or_default().to_owned();
                 let schema = if t["inputSchema"].is_object() { t["inputSchema"].clone() } else { json!({ "type": "object", "properties": {} }) };
+                // Schéma démesuré : il gonflerait chaque requête au modèle, l'outil est écarté.
+                if schema.to_string().len() > MAX_SCHEMA_BYTES {
+                    continue;
+                }
                 out.push((name.to_owned(), desc, schema));
             }
-            cursor = res["nextCursor"].as_str().map(str::to_owned);
-            if cursor.is_none() || out.len() > 1000 {
+            let Some(next) = res["nextCursor"].as_str().map(str::to_owned) else { break };
+            if out.len() > 1000 || !seen.insert(next.clone()) {
                 break;
             }
+            cursor = Some(next);
         }
         Ok(out)
     }
@@ -456,6 +567,9 @@ fn connect_http(cfg: &ServerConfig) -> R<Conn> {
     crate::venice::validate_base_url(&url)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // Pas de suivi automatique : les en-têtes de `cfg.headers` (clé d'API…) seraient
+        // renvoyés à l'hôte de destination, y compris en HTTP ou sur le réseau local.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
     Ok(Conn {
@@ -518,7 +632,7 @@ fn result_to_text(res: &Value) -> (String, bool) {
     if parts.is_empty() && !res["structuredContent"].is_null() {
         parts.push(res["structuredContent"].to_string());
     }
-    (parts.join("\n"), is_error)
+    (truncate_chars(parts.join("\n"), MAX_RESULT_CHARS), is_error)
 }
 
 impl McpManager {
@@ -686,11 +800,34 @@ mod tests {
         assert!(exposed_name(&"x".repeat(100), "t", &[]).len() <= 64);
     }
 
+    fn parse_sse(body: &[u8], id: u64) -> Option<Value> {
+        let mut p = SseParser::default();
+        p.feed(body, id).or_else(|| p.finish(id))
+    }
+
     #[test]
     fn sse_parsing_finds_matching_response() {
         let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"ok\":1}}\n\n";
-        assert_eq!(parse_sse_for_id(body, 3).unwrap()["result"]["ok"], 1);
-        assert!(parse_sse_for_id(body, 4).is_none());
+        assert_eq!(parse_sse(body.as_bytes(), 3).unwrap()["result"]["ok"], 1);
+        assert!(parse_sse(body.as_bytes(), 4).is_none());
+    }
+
+    #[test]
+    fn sse_parsing_is_incremental() {
+        // Découpage octet par octet, fins de ligne CRLF, donnée sur deux lignes et
+        // caractère UTF-8 coupé entre deux morceaux.
+        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":2,\"result\":{\"t\":\"été\"}}\r\n\r\n";
+        let mut p = SseParser::default();
+        let found = body.as_bytes().iter().find_map(|b| p.feed(std::slice::from_ref(b), 2));
+        assert_eq!(found.unwrap()["result"]["t"], "été");
+        // Pas de réponse avant la ligne vide terminant l'événement.
+        let mut p = SseParser::default();
+        assert!(p.feed(b"data: {\"id\":5,\"result\":{}}\n", 5).is_none());
+        assert!(p.feed(b"\n", 5).is_some());
+        // Dernier événement sans ligne vide finale : rendu à la fin du flux.
+        let mut p = SseParser::default();
+        assert!(p.feed(b"data: {\"id\":6,\"result\":{}}", 6).is_none());
+        assert!(p.finish(6).is_some());
     }
 
     #[test]
@@ -698,5 +835,15 @@ mod tests {
         let (t, e) = result_to_text(&json!({"content":[{"type":"text","text":"a"},{"type":"image","mimeType":"image/png"}],"isError":true}));
         assert_eq!(t, "a\n[image image/png]");
         assert!(e);
+    }
+
+    #[test]
+    fn long_tool_results_are_truncated() {
+        let long = "é".repeat(MAX_RESULT_CHARS + 10);
+        let (t, _) = result_to_text(&json!({"content":[{"type":"text","text":long}]}));
+        assert!(t.starts_with(&"é".repeat(MAX_RESULT_CHARS)));
+        assert!(t.ends_with(&format!("tronqué : {MAX_RESULT_CHARS} caractères affichés sur {}]", MAX_RESULT_CHARS + 10)));
+        assert_eq!(truncate_chars("abc".into(), 3), "abc");
+        assert!(truncate_chars("abcd".into(), 3).starts_with("abc\n\n[…"));
     }
 }
