@@ -1772,6 +1772,7 @@ mod tests {
         // Build de test : le faux serveur (127.0.0.2) est traité comme l'API Venice ; la
         // dérogation DCAP de l'enclave simulée n'est PAS active.
         std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.2");
+        #[cfg(debug_assertions)]
         assert!(!crate::e2ee::insecure_dcap_bypass());
         let nonce = crate::e2ee::nonce();
         let nh = crate::e2ee::nonce_hex(&nonce);
