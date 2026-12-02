@@ -141,6 +141,9 @@ pub struct ModelInfo {
 /// Délai max avant les en-têtes de réponse, puis entre deux morceaux du flux.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(180);
 const STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longueur maximale d'une ligne SSE en attente de son saut de ligne : un morceau légitime
+/// pèse quelques Ko ; au-delà, un flux hostile ou défectueux ferait grossir la mémoire sans fin.
+const MAX_SSE_LINE: usize = 4 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 5;
 
 fn is_retryable(status: reqwest::StatusCode) -> bool {
@@ -677,6 +680,9 @@ pub async fn chat_stream(
         };
         let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk.map_err(|e| format!("Flux interrompu : {e}"))?);
+        if buf.len() > MAX_SSE_LINE && !buf.contains(&b'\n') {
+            return Err(format!("Réponse invalide : ligne de flux trop longue (plus de {} Mo)", MAX_SSE_LINE >> 20));
+        }
 
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1231,7 +1237,28 @@ pub async fn attestation(base: &str, key: &str, model: &str, nonce_hex: &str) ->
     if !resp.status().is_success() {
         return Err(format!("Attestation de l'enclave impossible : {}", api_error(resp).await));
     }
-    resp.json().await.map_err(|e| e.to_string())
+    let body = read_capped(resp, MAX_ATTESTATION_BODY, "Attestation de l'enclave").await?;
+    serde_json::from_slice(&body).map_err(|e| format!("Attestation de l'enclave illisible : {e}"))
+}
+
+/// Taille maximale d'une attestation (quote, journal d'événements, configuration : ~70 Ko).
+const MAX_ATTESTATION_BODY: usize = 4 * 1024 * 1024;
+/// Taille maximale d'une réponse d'Intel PCS (CRL, TCB Info, identité du QE : quelques Ko).
+const MAX_PCS_BODY: usize = 1024 * 1024;
+
+/// Corps de réponse lu par morceaux, refusé au-delà de `max` octets.
+async fn read_capped(mut resp: reqwest::Response, max: usize, what: &str) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(format!("{what} : réponse trop volumineuse"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{what} illisible : {e}"))? {
+        if out.len() + chunk.len() > max {
+            return Err(format!("{what} : réponse trop volumineuse"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ collatérale DCAP (Intel PCS)
@@ -1287,8 +1314,8 @@ async fn pcs_get(client: &reqwest::Client, url: &str, chain_headers: &[&str]) ->
         None if chain_headers.is_empty() => String::new(),
         None => return Err(format!("Collatérale Intel incomplète : en-tête {} absent", chain_headers[0])),
     };
-    let body = resp.bytes().await.map_err(|e| format!("Collatérale Intel illisible : {e}"))?;
-    Ok((chain, body.to_vec()))
+    let body = read_capped(resp, MAX_PCS_BODY, "Collatérale Intel").await?;
+    Ok((chain, body))
 }
 
 /// Objet JSON signé par Intel (TCB Info ou identité du QE) : texte exact de l'objet et
@@ -1725,7 +1752,12 @@ mod tests {
                 let mut req = vec![0u8; 8192];
                 let n = sock.read(&mut req).await.unwrap_or(0);
                 log.lock().unwrap().push(String::from_utf8_lossy(&req[..n]).into_owned());
-                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                // « … (sans longueur) » : corps sans Content-Length, lu jusqu'à la fermeture.
+                let (status, length) = match status.strip_suffix(" (sans longueur)") {
+                    Some(s) => (s, String::new()),
+                    None => (status, format!("Content-Length: {}\r\n", body.len())),
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{length}Connection: close\r\n\r\n");
                 let _ = sock.write_all(head.as_bytes()).await;
                 let _ = sock.write_all(&body).await;
                 let _ = sock.shutdown().await;
@@ -1868,6 +1900,29 @@ mod tests {
         let (r, ev) = run_e2ee_stream(&session, cited).await;
         assert!(r.is_ok());
         assert!(!ev.iter().any(|e| e.contains("INJECTÉ") || e.contains("piege")), "{ev:?}");
+    }
+
+    /// Réponses démesurées : ligne de flux sans fin, attestation géante (avec ou sans
+    /// Content-Length) refusées au lieu d'être accumulées en mémoire.
+    #[tokio::test]
+    async fn oversized_responses_are_rejected() {
+        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.2");
+        let session = crate::e2ee::Session::new(
+            k256::SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
+        );
+        let endless = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}", "ab".repeat(MAX_SSE_LINE / 2 + 1024));
+        let (r, _) = run_e2ee_stream(&session, endless).await;
+        assert!(r.unwrap_err().contains("trop longue"));
+        let nh = crate::e2ee::nonce_hex(&crate::e2ee::nonce());
+        let huge = format!("{{\"intel_quote\":\"{}\"}}", "0".repeat(MAX_ATTESTATION_BODY + 1)).into_bytes();
+        for status in ["200 OK", "200 OK (sans longueur)"] {
+            let (base, _) = fake_server(status, huge.clone()).await;
+            assert!(attestation(&base, "k", "e2ee-m", &nh).await.unwrap_err().contains("trop volumineuse"), "{status}");
+        }
+        // Taille normale : acceptée, avec ou sans Content-Length.
+        let (base, _) = fake_server("200 OK (sans longueur)", br#"{"model":"e2ee-m"}"#.to_vec()).await;
+        assert_eq!(attestation(&base, "k", "e2ee-m", &nh).await.unwrap()["model"], "e2ee-m");
     }
 
     /// Vérification réelle (réseau), sans clé API et sans rien écrire : attestation fraîche de
