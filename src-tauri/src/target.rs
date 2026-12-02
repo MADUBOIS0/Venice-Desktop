@@ -25,28 +25,33 @@ const SEP: &str = "\u{1}__MDFILE__";
 const GUARD_EXIT: i32 = 45;
 
 /// Fonctions shell (POSIX) du confinement distant, précédées de `MD_ROOT=<racine>` :
-/// - `md_real CHEMIN` : chemin réel, liens symboliques résolus, composants absents compris
-///   (`realpath -m` de GNU, sinon `readlink -f` sur le premier ancêtre existant) ;
+/// - `md_real CHEMIN` : chemin réel dans `md_v`, liens symboliques résolus, composants absents
+///   compris (`realpath -m` de GNU, sinon `readlink -f` sur le premier ancêtre existant) ;
 /// - `md_guard CHEMIN` : quitte (code 45) si la cible réelle sort de la racine réelle.
 ///
 /// Le contrôle lexical de `remote_path` ne suffit pas : `cfg -> /etc/shadow` dans le dépôt
 /// serait suivi par `cat` ou `cat >`.
+///
+/// `$(…)` retire les retours à la ligne finaux : sans le témoin `.`, un lien vers le voisin
+/// « <racine>\n » passerait pour la racine elle-même. `md_real` renvoie donc son résultat dans
+/// `md_v` plutôt que sur sa sortie.
 const SH_GUARD: &str = r#"md_real() {
   case "$1" in /*) ;; *) return 1;; esac
-  if md_r=$(realpath -m -- "$1" 2>/dev/null) && [ -n "$md_r" ]; then printf '%s\n' "$md_r"; return 0; fi
+  if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; return 0; fi
   md_p=$1 md_t=
   while [ ! -e "$md_p" ] && [ ! -L "$md_p" ]; do
     md_t=/${md_p##*/}$md_t
     md_p=${md_p%/*}
     [ -n "$md_p" ] || md_p=/
   done
-  md_r=$(readlink -f -- "$md_p" 2>/dev/null) || md_r=$(realpath -- "$md_p" 2>/dev/null) || return 1
-  [ -n "$md_r" ] || return 1
-  md_r=${md_r%/}$md_t
-  printf '%s\n' "${md_r:-/}"
+  md_v=$(readlink -f -- "$md_p" 2>/dev/null && echo .) || md_v=$(realpath -- "$md_p" 2>/dev/null && echo .) || return 1
+  [ "$md_v" != . ] || return 1
+  md_v=${md_v%?.}
+  md_v=${md_v%/}$md_t
+  [ -n "$md_v" ] || md_v=/
 }
 md_guard() {
-  md_R=$(md_real "$MD_ROOT") && md_x=$(md_real "$1") || { echo 'Accès refusé : chemin impossible à vérifier sur le serveur (realpath ou readlink -f requis)' >&2; exit 45; }
+  md_real "$MD_ROOT" && md_R=$md_v && md_real "$1" && md_x=$md_v || { echo 'Accès refusé : chemin impossible à vérifier sur le serveur (realpath ou readlink -f requis)' >&2; exit 45; }
   md_R=${md_R%/}
   case "$md_x" in "$md_R"|"$md_R"/*) ;; *) echo 'Accès refusé : le chemin sort du dossier de projet (lien symbolique)' >&2; exit 45;; esac
 }
@@ -275,9 +280,9 @@ impl Target {
                 // du dossier de projet (lien symbolique) sont ignorés.
                 let names = INSTRUCTION_FILES.iter().map(|n| quote(n)).collect::<Vec<_>>().join(" ");
                 let script = format!(
-                    "{prelude}cd -- {root} || exit 1\nmd_R=$(md_real \"$MD_ROOT\") || exit 0\nmd_R=${{md_R%/}}\n\
+                    "{prelude}cd -- {root} || exit 1\nmd_real \"$MD_ROOT\" || exit 0\nmd_R=${{md_v%/}}\n\
                      for f in {names}; do\n\
-                     md_x=$(md_real \"$md_R/$f\") || continue\n\
+                     md_real \"$md_R/$f\" || continue\nmd_x=$md_v\n\
                      case \"$md_x\" in \"$md_R\"/*) ;; *) continue;; esac\n\
                      if [ -f \"$md_x\" ]; then printf '\\001__MDFILE__%s\\n' \"$f\"; head -c {max} -- \"$md_x\"; fi\n\
                      done",
@@ -599,18 +604,26 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("secret"), root.join("cfg")).unwrap();
         std::os::unix::fs::symlink(&dir, root.join("haut")).unwrap();
         std::os::unix::fs::symlink(root.join("src"), root.join("lien-src")).unwrap();
+        // Voisin « projet\n » : `$(…)` retirait le retour à la ligne, la cible passait pour la racine.
+        let voisin = dir.join("projet\n");
+        std::fs::write(&voisin, "secret").unwrap();
+        std::os::unix::fs::symlink(&voisin, root.join("nl")).unwrap();
         let root_s = root.display().to_string();
-        let guard = |p: &str| {
-            let script = format!("MD_ROOT={}\n{SH_GUARD}md_guard {}", quote(&root_s), quote(&format!("{root_s}/{p}")));
-            std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.code()
-        };
-        assert_eq!(guard(""), Some(0));
-        assert_eq!(guard("src/main.rs"), Some(0));
-        assert_eq!(guard("nouveau/dossier/x.rs"), Some(0));
-        assert_eq!(guard("lien-src/a.rs"), Some(0));
-        assert_eq!(guard("cfg"), Some(GUARD_EXIT));
-        assert_eq!(guard("haut/secret"), Some(GUARD_EXIT));
-        assert_eq!(guard("haut/nouveau"), Some(GUARD_EXIT));
+        // Sans `realpath -m` (BusyBox, macOS) : repli sur `readlink -f`.
+        for prefix in ["", "realpath() { return 1; }\n"] {
+            let guard = |p: &str| {
+                let script = format!("{prefix}MD_ROOT={}\n{SH_GUARD}md_guard {}", quote(&root_s), quote(&format!("{root_s}/{p}")));
+                std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.code()
+            };
+            assert_eq!(guard(""), Some(0));
+            assert_eq!(guard("src/main.rs"), Some(0));
+            assert_eq!(guard("nouveau/dossier/x.rs"), Some(0));
+            assert_eq!(guard("lien-src/a.rs"), Some(0));
+            assert_eq!(guard("cfg"), Some(GUARD_EXIT));
+            assert_eq!(guard("haut/secret"), Some(GUARD_EXIT));
+            assert_eq!(guard("haut/nouveau"), Some(GUARD_EXIT));
+            assert_eq!(guard("nl"), Some(GUARD_EXIT), "{prefix}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
