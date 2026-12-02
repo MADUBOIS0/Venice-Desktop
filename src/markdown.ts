@@ -73,7 +73,8 @@ function codeBlockHtml(language: string, html: string): string {
 
 export function renderMarkdown(src: string): string {
   codeBlocks = [];
-  codeNonce = crypto.randomUUID().replace(/-/g, "");
+  // getRandomValues (et non randomUUID) : disponible même hors « contexte sécurisé » (tauri:// sous Linux).
+  codeNonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
   try {
     const html = marked.parse(src, { async: false }) as string;
     const clean = DOMPurify.sanitize(html, MD_CONFIG);
