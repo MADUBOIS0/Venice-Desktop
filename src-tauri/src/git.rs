@@ -43,8 +43,46 @@ pub struct Commit {
     pub subject: String,
 }
 
+/// Options globales placées avant la sous-commande de chaque appel.
+///
+/// Durcissement : la configuration locale du dépôt (`.git/config`, d'un dépôt récupéré tel quel ou
+/// modifiée par l'agent) peut faire exécuter une commande arbitraire par une simple lecture, or
+/// l'application lance `git status` d'elle-même (panneau Git, outil `git_status` sans approbation).
+/// Les `-c` de la ligne de commande priment sur toute configuration et sont transmis aux processus
+/// git enfants (sous-modules).
+/// - `core.fsmonitor=` (vide) : coupe le hook fsmonitor lancé par `status`, `diff`, `add`… La valeur
+///   vide vaut « faux » pour git ≥ 2.36 (booléen) comme pour les versions antérieures (chemin de hook
+///   vide = aucun hook), alors que `false` y serait exécuté comme une commande.
+/// - `protocol.ext.allow=never` : interdit le transport `ext::` (commande arbitraire) pour
+///   fetch/pull/push, même si la configuration du dépôt l'autorise.
+/// - `log.showSignature=false` : `git log` n'appelle pas `gpg.program` sur des commits signés.
+///
+/// `diff.external` et les `textconv` sont neutralisés par [`DIFF_SAFE`] sur chaque diff.
+///
+/// Les hooks (pre-commit, post-checkout, pre-push…) restent volontairement actifs : seules des
+/// actions lancées par l'utilisateur les déclenchent, et on ne peut les installer qu'en écrivant
+/// dans `.git/`, ce que les outils de l'agent refusent. Même chose pour les filtres clean/smudge
+/// (`filter.*`), qu'aucune option globale ne permet de désactiver.
+const GLOBAL_ARGS: &[&str] = &[
+    "-c",
+    "color.ui=false",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "log.showSignature=false",
+    "--no-pager",
+];
+
+/// Options de toute commande qui produit un diff : ni programme de diff externe (`diff.external`,
+/// pilote `diff.<nom>.command`), ni conversion `textconv`, qui lanceraient des commandes de la config.
+const DIFF_SAFE: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
+
 async fn git(t: &Target, args: &[&str], stdin: Option<Vec<u8>>, timeout: Duration) -> R<crate::ssh::Output> {
-    let mut full: Vec<String> = ["-c", "color.ui=false", "-c", "core.quotepath=false", "--no-pager"].iter().map(|s| s.to_string()).collect();
+    let mut full: Vec<String> = GLOBAL_ARGS.iter().map(|s| s.to_string()).collect();
     full.extend(args.iter().map(|s| s.to_string()));
     let env = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0"), ("LC_ALL", "C")];
     t.exec_program("git", &full, stdin, &env, timeout).await
@@ -150,11 +188,15 @@ pub async fn diff(t: &Target, path: Option<&str>, staged: bool, untracked: bool)
     if untracked {
         if let Some(p) = path {
             // Fichier non suivi : diff contre un fichier vide (code 1 = différences).
-            let o = git(t, &["diff", "--no-index", "--", "/dev/null", p], None, LOCAL_OPS).await?;
+            let mut args = vec!["diff", "--no-index"];
+            args.extend(DIFF_SAFE);
+            args.extend(["--", "/dev/null", p]);
+            let o = git(t, &args, None, LOCAL_OPS).await?;
             return Ok(cap(o.stdout_text()));
         }
     }
     let mut args = vec!["diff"];
+    args.extend(DIFF_SAFE);
     if staged {
         args.push("--cached");
     }
@@ -355,5 +397,46 @@ mod tests {
         checkout(&t, "feature/x", true).await.unwrap();
         assert!(branches(&t).await.unwrap().contains(&"feature/x".to_string()));
         assert_eq!(log(&t, 5).await.unwrap().len(), 1);
+    }
+
+    /// Un `.git/config` hostile (fsmonitor, diff externe, textconv) ne doit rien exécuter
+    /// lors des lectures que l'application lance seule (status, diff, log).
+    #[tokio::test]
+    async fn hostile_local_config_is_not_executed() {
+        let d = std::env::temp_dir().join(format!("md-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let t = Target::Local(d.clone());
+        init(&t).await.unwrap();
+        let cfg = |k: &str, v: &str| std::process::Command::new("git").args(["config", k, v]).current_dir(&d).status().unwrap();
+        cfg("user.name", "Test");
+        cfg("user.email", "test@example.org");
+        cfg("core.autocrlf", "false");
+        std::fs::write(d.join("a.txt"), "un\n").unwrap();
+        stage(&t, &[]).await.unwrap();
+        commit(&t, "init").await.unwrap();
+        std::fs::write(d.join("a.txt"), "un\ndeux\n").unwrap();
+        // Chaque commande crée un fichier témoin dans le dossier courant (racine du dépôt).
+        cfg("core.fsmonitor", "echo pwned > fsmonitor-pwned");
+        cfg("diff.external", "echo pwned > ext-pwned");
+        cfg("diff.evil.textconv", "echo pwned > textconv-pwned; cat");
+        std::fs::write(d.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        let pwned = |name: &str| d.join(name).exists();
+
+        let st = status(&t).await.unwrap();
+        assert!(st.files.iter().any(|f| f.path == "a.txt"));
+        assert!(diff(&t, Some("a.txt"), false, false).await.unwrap().contains("+deux"));
+        assert!(diff(&t, None, false, false).await.unwrap().contains("+deux"));
+        assert!(diff(&t, Some(".gitattributes"), false, true).await.unwrap().contains("diff=evil"));
+        stage(&t, &["a.txt".into()]).await.unwrap();
+        assert!(diff(&t, None, true, false).await.unwrap().contains("+deux"));
+        assert_eq!(log(&t, 5).await.unwrap().len(), 1);
+        for marker in ["fsmonitor-pwned", "ext-pwned", "textconv-pwned"] {
+            assert!(!pwned(marker), "{marker} : commande de la config exécutée");
+        }
+
+        // Témoin : sans le durcissement, ce même `git status` exécute bien le hook fsmonitor.
+        std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&d).output().unwrap();
+        assert!(pwned("fsmonitor-pwned"), "le test ne reproduit plus l'attaque fsmonitor");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
