@@ -940,6 +940,30 @@ mod tests {
     }
 
     #[test]
+    fn default_permission_is_prudent_but_explicit_choice_kept() {
+        // Pas de fichier (valeurs par défaut) ou fichier sans la clé : acceptEdits.
+        assert_eq!(Settings::default().default_permission, "acceptEdits");
+        let mut s: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        migrate_settings(&mut s);
+        assert_eq!(s.default_permission, "acceptEdits");
+        // Fichier illisible : `load_settings` retombe sur les valeurs par défaut.
+        let s: Settings = serde_json::from_slice(b"{corrompu").unwrap_or_default();
+        assert_eq!(s.default_permission, "acceptEdits");
+        assert!(s.encrypt_data);
+        // Choix explicite conservé à la lecture, à la migration et à la réécriture.
+        for mode in ["auto", "ask", "acceptEdits"] {
+            let raw = format!(r#"{{"defaultPermission":"{mode}","settingsVersion":0}}"#);
+            let mut s: Settings = serde_json::from_str(&raw).unwrap();
+            migrate_settings(&mut s);
+            assert_eq!(s.default_permission, mode);
+            let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!(back.default_permission, mode);
+        }
+        // Le champ est toujours sérialisé : un fichier écrit par l'application le contient.
+        assert!(serde_json::to_value(Settings::default()).unwrap().get("defaultPermission").is_some());
+    }
+
+    #[test]
     fn single_system_prompt_becomes_a_preset() {
         let mut s: Settings = serde_json::from_str(r#"{"systemPrompt":"Réponds en français."}"#).unwrap();
         migrate_settings(&mut s);
