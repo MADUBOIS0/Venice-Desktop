@@ -108,6 +108,20 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Commande donnée à ssh pour exécuter `script` avec `sh`. sshd la fait interpréter par le
+/// shell de connexion de l'utilisateur, qui n'est pas toujours POSIX : entre apostrophes, fish
+/// interprète `\'` et `\\` (un nom de fichier contenant `\'` sortait de la citation et exécutait
+/// une commande, sans passer par `md_guard`), csh et tcsh refusent les retours à la ligne et
+/// exécutaient le script ligne à ligne. Le script voyage donc en base64 : la commande ne
+/// contient que des caractères neutres pour tous ces shells.
+fn remote_command(script: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script);
+    format!(
+        "exec sh -c 'b={b64}; for d in \"base64 -d\" \"base64 -D\" \"openssl base64 -d -A\"; do s=$(printf %s \"$b\" | $d 2>/dev/null) && break; done || exit 126; eval \"$s\"'"
+    )
+}
+
 fn exe(name: &str) -> PathBuf {
     if cfg!(windows) {
         // Client OpenSSH intégré à Windows 10/11.
@@ -292,6 +306,10 @@ const PID_MARKER: &str = "__MDPID__";
 /// Si `cancel` se déclenche (ou au délai), le groupe de processus distant est tué.
 pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Duration, cancel: Option<Arc<Notify>>) -> R<Output> {
     validate(h)?;
+    // `sh` supprimerait le NUL du script décodé : « .\0. » deviendrait « .. » après le contrôle lexical.
+    if script.contains('\0') {
+        return Err("Caractère NUL interdit dans une commande ou un chemin distant".into());
+    }
     if h.uses_password() {
         remember_hostname(h).await;
     }
@@ -299,7 +317,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
     let timeout = if h.uses_password() && !ensure_master(h).await? { timeout + AUTH_TIMEOUT } else { timeout };
     // $$ est le PID du shell qui exécute le script, chef de session côté sshd :
     // il sert à tuer toute la commande en cas d'annulation.
-    let remote = format!("exec sh -c {}", quote(&format!("echo {PID_MARKER}$$ >&2\n{script}")));
+    let remote = remote_command(&format!("echo {PID_MARKER}$$ >&2\n{script}"));
     let mut cmd = base_command(h, &[]);
     cmd.arg("--").arg(&h.host).arg(remote);
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -365,7 +383,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
                 "kill -TERM -{pid} 2>/dev/null || exit 0; for i in 1 2 3 4 5; do kill -0 -{pid} 2>/dev/null || exit 0; sleep 1; done; kill -KILL -{pid} 2>/dev/null; true"
             );
             let mut k = base_command(&host, &[]);
-            k.arg("--").arg(&host.host).arg(format!("exec sh -c {}", quote(&script)));
+            k.arg("--").arg(&host.host).arg(remote_command(&script));
             k.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             if let Ok(mut c) = k.spawn() {
                 let _ = tokio::time::timeout(Duration::from_secs(30), c.wait()).await;
@@ -620,6 +638,23 @@ mod tests {
     fn quoting_survives_single_quotes() {
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote("a b; rm -rf /"), "'a b; rm -rf /'");
+    }
+
+    /// La commande distante ne dépend pas du shell de connexion : fish lisait `\'` entre
+    /// apostrophes comme une apostrophe échappée (injection), tcsh refusait les retours à la ligne.
+    #[test]
+    fn remote_command_is_login_shell_neutral() {
+        let script = [r#"printf '%s|' "x\\'; touch PWN #" 'it'\''s'"#, r#"echo "$((1+1))" !! `echo ok`"#].join("\n");
+        let cmd = remote_command(&script);
+        assert!(!cmd.contains(['\\', '\n', '\r', '!', '`']), "{cmd}");
+        assert_eq!(cmd.matches('\'').count(), 2, "{cmd}");
+        #[cfg(unix)]
+        {
+            // Comme sshd : le shell de connexion (ici sh) reçoit la commande avec -c.
+            let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "x\\'; touch PWN #|it's|2 !! ok\n");
+            assert!(out.status.success());
+        }
     }
 
     #[test]
