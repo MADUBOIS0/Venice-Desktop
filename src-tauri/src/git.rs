@@ -56,6 +56,10 @@ pub struct Commit {
 /// - `protocol.ext.allow=never` : interdit le transport `ext::` (commande arbitraire) pour
 ///   fetch/pull/push, même si la configuration du dépôt l'autorise.
 /// - `log.showSignature=false` : `git log` n'appelle pas `gpg.program` sur des commits signés.
+/// - `safe.bareRepository=explicit` (git ≥ 2.38) : refuse un dépôt « nu » découvert dans le dossier
+///   courant. Sans cela, l'agent pourrait contourner la protection de `.git/` en écrivant `HEAD`,
+///   `config`, `objects/` et `refs/` à la racine du projet : git utiliserait ce faux dépôt (et sa
+///   config : `remote.*.uploadpack`, `core.sshCommand`…) au lieu du vrai.
 ///
 /// `diff.external` et les `textconv` sont neutralisés par [`DIFF_SAFE`] sur chaque diff.
 ///
@@ -74,6 +78,8 @@ const GLOBAL_ARGS: &[&str] = &[
     "protocol.ext.allow=never",
     "-c",
     "log.showSignature=false",
+    "-c",
+    "safe.bareRepository=explicit",
     "--no-pager",
 ];
 
@@ -614,5 +620,36 @@ mod tests {
         std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&d).output().unwrap();
         assert!(!markers(&marks).is_empty(), "le test ne reproduit plus l'attaque fsmonitor de sous-module");
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    /// Faux dépôt nu planté à la racine d'un projet (sous-dossier d'un vrai dépôt) par de simples
+    /// écritures hors de `.git/` : git ne doit pas l'utiliser, ni exécuter sa config au `fetch`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn planted_bare_repository_is_refused() {
+        let base = std::env::temp_dir().join(format!("md-git-qa-{}", uuid::Uuid::new_v4()));
+        let (mono, marks) = (base.join("mono"), base.join("temoins"));
+        let projet = mono.join("projet");
+        std::fs::create_dir_all(&projet).unwrap();
+        std::fs::create_dir_all(&marks).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&mono).status().unwrap().success());
+        // Ce que write_file peut produire : aucun chemin ne contient `.git`.
+        std::fs::write(projet.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(projet.join("objects")).unwrap();
+        std::fs::create_dir_all(projet.join("refs").join("heads")).unwrap();
+        let up = base.join("uploadpack.sh");
+        std::fs::write(&up, format!("#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n", marks.join("uploadpack-pwned").display())).unwrap();
+        std::fs::set_permissions(&up, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        git_cfg(&projet, Some("config"), "remote.origin.url", mono.to_str().unwrap());
+        git_cfg(&projet, Some("config"), "remote.origin.uploadpack", up.to_str().unwrap());
+        git_cfg(&projet, Some("config"), "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        let t = Target::Local(projet.clone());
+        assert!(fetch(&t).await.is_err());
+        assert!(!status(&t).await.is_ok_and(|s| s.is_repo));
+        assert_eq!(markers(&marks), Vec::<String>::new());
+        // Témoin : sans `safe.bareRepository=explicit`, git utilise le faux dépôt et lance uploadpack.
+        std::process::Command::new("git").args(["fetch", "-q"]).current_dir(&projet).output().unwrap();
+        assert!(!markers(&marks).is_empty(), "le test ne reproduit plus l'attaque du dépôt nu planté");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
