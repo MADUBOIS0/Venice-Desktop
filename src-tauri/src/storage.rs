@@ -337,10 +337,23 @@ fn settings_path(app: &AppHandle) -> R<PathBuf> {
 }
 
 /// Écriture atomique (fichier temporaire + rename) pour ne jamais corrompre l'historique.
+/// Le fichier temporaire porte un nom unique dans le même dossier : `<id>.json` et `<id>.emb`
+/// (ou deux écritures concurrentes du même fichier) ne partagent jamais le même temporaire.
 fn write_atomic(path: &Path, bytes: &[u8]) -> R<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let tmp = temp_path(path);
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4().simple()))
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) -> R<()> {
@@ -425,9 +438,14 @@ pub fn reseal_all(app: &AppHandle) -> R<usize> {
     Ok(n)
 }
 
-/// Les identifiants servent de nom de fichier : on refuse tout ce qui n'est pas [A-Za-z0-9-].
+/// Les identifiants servent de nom de fichier : on refuse tout ce qui n'est pas [A-Za-z0-9-],
+/// ainsi que « index » (`conversations/index.json` est l'index, quelle que soit la casse).
 fn check_id(id: &str) -> R<()> {
-    if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !id.eq_ignore_ascii_case("index")
+    {
         Ok(())
     } else {
         Err("Identifiant de conversation invalide".into())
@@ -985,6 +1003,22 @@ mod tests {
         assert!(check_id("../etc/passwd").is_err());
         assert!(check_id("a/b").is_err());
         assert!(check_id("").is_err());
+        // Ne doit pas écraser l'index des conversations.
+        assert!(check_id("index").is_err());
+        assert!(check_id("INDEX").is_err());
+        assert!(check_id("index-2").is_ok());
+    }
+
+    #[test]
+    fn temp_files_are_unique_per_target() {
+        let dir = Path::new("projects");
+        let json = temp_path(&dir.join("abc.json"));
+        let emb = temp_path(&dir.join("abc.emb"));
+        assert_ne!(json, emb);
+        assert_ne!(json, temp_path(&dir.join("abc.json")));
+        assert_eq!(json.parent(), Some(dir));
+        assert!(json.file_name().unwrap().to_string_lossy().starts_with("abc.json."));
+        assert_eq!(json.extension().and_then(|x| x.to_str()), Some("tmp"));
     }
 
     #[test]
