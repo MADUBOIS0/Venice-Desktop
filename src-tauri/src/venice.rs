@@ -551,6 +551,35 @@ pub fn citations(v: &Value) -> Vec<Citation> {
         .collect()
 }
 
+/// Nombre maximal d'appels d'outils dans une réponse : borne l'index fourni par le serveur
+/// (un index énorme ferait allouer un vecteur géant et avorter le processus).
+const MAX_TOOL_CALLS: usize = 128;
+
+/// Position d'un appel d'outil dans la réponse en cours (champ `index`, ou rang dans le morceau).
+fn tool_call_index(tc: &Value, pos: usize) -> Result<usize, String> {
+    let idx = match tc["index"].as_u64() {
+        Some(i) => usize::try_from(i).ok(),
+        None => Some(pos),
+    };
+    idx.filter(|&i| i < MAX_TOOL_CALLS)
+        .ok_or_else(|| format!("Réponse invalide : index d'appel d'outil hors limites (maximum {MAX_TOOL_CALLS} appels)"))
+}
+
+/// Morceau d'un flux E2EE : seuls le contenu et le raisonnement chiffrés sont admis.
+/// Aucun outil n'est déclaré à l'enclave (`e2ee_body` n'envoie pas de `tools`) : des appels d'outils, ou un contenu
+/// structuré (liste de blocs) qui ne peut pas être chiffré, ne viennent pas de l'enclave.
+fn check_e2ee_delta(delta: &Value) -> Result<(), String> {
+    match delta.get("tool_calls") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.is_empty() => {}
+        Some(_) => return Err("E2EE : appel d'outil reçu d'un modèle E2EE, qui n'a accès à aucun outil : abandon".into()),
+    }
+    match delta.get("content") {
+        None | Some(Value::Null | Value::String(_)) => Ok(()),
+        Some(_) => Err("E2EE : contenu non chiffré reçu d'un modèle E2EE : abandon".into()),
+    }
+}
+
 pub async fn chat_stream(
     base: &str,
     key: &str,
@@ -663,7 +692,9 @@ pub async fn chat_stream(
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                 return Err(format!("Erreur API : {}", err["message"].as_str().or(err.as_str()).unwrap_or(&err.to_string())));
             }
-            if !cited {
+            // Modèle E2EE : la recherche web est coupée (elle ferait fuiter le contenu), des
+            // citations ne peuvent donc venir que d'un relais hors enclave : ignorées.
+            if !cited && opts.e2ee.is_none() {
                 let items = citations(&v);
                 if !items.is_empty() {
                     cited = true;
@@ -672,11 +703,15 @@ pub async fn chat_stream(
             }
             let choice = &v["choices"][0];
             let delta = &choice["delta"];
+            if opts.e2ee.is_some() {
+                check_e2ee_delta(delta)?;
+            }
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(r) = delta[key].as_str().filter(|r| !r.is_empty()) {
+                    // Comme le contenu : en E2EE, un raisonnement non chiffré n'est jamais affiché.
                     let text = match opts.e2ee {
-                        Some(s) if crate::e2ee::looks_encrypted(r) => s.decrypt(r)?,
-                        _ => r.to_owned(),
+                        Some(s) => s.decrypt(r).map_err(|e| format!("E2EE (raisonnement) : {e}"))?,
+                        None => r.to_owned(),
                     };
                     let _ = on_event.send(StreamEvent::Reasoning { text });
                     break;
@@ -688,10 +723,12 @@ pub async fn chat_stream(
                     let plain = s.decrypt(chunk).map_err(|e| format!("E2EE : {e}"))?;
                     emit_content(&Value::String(plain), &mut splitter, on_event);
                 }
-                _ => emit_content(&delta["content"], &mut splitter, on_event),
+                // Contenu vide (ou structuré, déjà refusé par `check_e2ee_delta`) : rien à afficher.
+                (Some(_), _) => {}
+                (None, _) => emit_content(&delta["content"], &mut splitter, on_event),
             }
             for (pos, tc) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
-                let idx = tc["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+                let idx = tool_call_index(tc, pos)?;
                 if calls.len() <= idx {
                     calls.resize_with(idx + 1, ToolCall::default);
                 }
@@ -1404,6 +1441,43 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].date.as_deref(), Some("2026-10-01"));
         assert_eq!(c[1].title, "https://b.example");
+    }
+
+    #[test]
+    fn tool_call_index_is_bounded() {
+        assert_eq!(tool_call_index(&json!({ "index": 3 }), 0).unwrap(), 3);
+        assert_eq!(tool_call_index(&json!({ "id": "call_1" }), 2).unwrap(), 2);
+        assert_eq!(tool_call_index(&json!({ "index": -1 }), 1).unwrap(), 1);
+        assert_eq!(tool_call_index(&json!({ "index": MAX_TOOL_CALLS - 1 }), 0).unwrap(), MAX_TOOL_CALLS - 1);
+        // Index démesuré fourni par le serveur : erreur, pas d'allocation géante.
+        assert!(tool_call_index(&json!({ "index": MAX_TOOL_CALLS }), 0).is_err());
+        assert!(tool_call_index(&json!({ "index": u64::MAX }), 0).is_err());
+        assert!(tool_call_index(&json!({}), MAX_TOOL_CALLS).is_err());
+    }
+
+    #[test]
+    fn e2ee_deltas_refuse_tools_and_structured_content() {
+        assert!(check_e2ee_delta(&Value::Null).is_ok());
+        assert!(check_e2ee_delta(&json!({ "content": "" })).is_ok());
+        assert!(check_e2ee_delta(&json!({ "role": "assistant", "content": null, "tool_calls": [] })).is_ok());
+        assert!(check_e2ee_delta(&json!({ "content": "0abc" })).is_ok());
+        let calls = json!({ "content": "", "tool_calls": [{ "index": 0, "function": { "name": "run_command", "arguments": "{}" } }] });
+        assert!(check_e2ee_delta(&calls).unwrap_err().contains("outil"));
+        assert!(check_e2ee_delta(&json!({ "tool_calls": {} })).is_err());
+        assert!(check_e2ee_delta(&json!({ "content": [{ "type": "text", "text": "en clair" }] })).is_err());
+    }
+
+    #[test]
+    fn e2ee_reasoning_must_be_encrypted() {
+        let client = crate::e2ee::Session::new(
+            k256::SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None },
+        );
+        // Ce que `chat_stream` applique à `delta.reasoning` en mode E2EE.
+        assert!(client.decrypt("je réfléchis en clair").is_err());
+        let eph = k256::SecretKey::random(&mut aes_gcm::aead::OsRng);
+        let enc = crate::e2ee::encrypt_for(&eph, &client.secret.public_key(), "pensée chiffrée").unwrap();
+        assert_eq!(client.decrypt(&enc).unwrap(), "pensée chiffrée");
     }
 
     #[test]

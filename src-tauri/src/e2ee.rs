@@ -2,8 +2,11 @@
 //!
 //! 1. Attestation : l'enclave renvoie un « quote » TDX dont le REPORTDATA lie notre nonce
 //!    (octets 32-63) et l'adresse Ethereum de sa clé publique (octets 0-19). On vérifie ces
-//!    liaisons localement, l'absence de mode debug et les résultats de vérification de Venice.
-//!    (La chaîne de certificats Intel n'est pas revérifiée localement : niveau « liaison ».)
+//!    liaisons localement, l'absence de mode debug et les résultats de vérification de Venice,
+//!    qui doivent être présents et positifs (refus par défaut).
+//!    (La chaîne de certificats Intel n'est pas revérifiée localement : niveau « liaison ».
+//!    Voir le TODO de `verify_attestation` : la confiance repose encore sur le service de
+//!    vérification de Venice.)
 //! 2. Chaque message est chiffré pour la clé de l'enclave : ECDH secp256k1 (clé éphémère du
 //!    client), HKDF-SHA256 (info « ecdsa_encryption »), AES-256-GCM ;
 //!    format hex(clé publique client 65 o ‖ IV 12 o ‖ chiffré+tag).
@@ -32,15 +35,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Valeur d'un chiffre hexadécimal (ASCII uniquement).
+fn nibble(b: u8) -> R<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("caractère hexadécimal invalide".into()),
+    }
+}
+
+/// Décode une chaîne hexadécimale venue du serveur. Travaille sur les octets (jamais de
+/// découpage de `str` par index) : un caractère non ASCII renvoie une erreur au lieu de paniquer.
 fn unhex(s: &str) -> R<Vec<u8>> {
     let s = s.trim().trim_start_matches("0x");
+    if !s.is_ascii() {
+        return Err("caractère hexadécimal invalide".into());
+    }
     if !s.len().is_multiple_of(2) {
         return Err("hexadécimal de longueur impaire".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "caractère hexadécimal invalide".to_string()))
-        .collect()
+    s.as_bytes().chunks_exact(2).map(|p| -> R<u8> { Ok((nibble(p[0])? << 4) | nibble(p[1])?) }).collect()
 }
 
 fn public_key(hex_key: &str) -> R<PublicKey> {
@@ -147,34 +162,73 @@ fn decode_quote(q: &str) -> R<Vec<u8>> {
         .map_err(|_| "quote TDX ni hexadécimal ni base64".to_string())
 }
 
+/// Contrôles TDX détaillés du service de vérification de Venice (objet `server_verification`).
+const TDX_SERVER_CHECKS: [(&str, &str); 4] = [
+    ("/server_verification/tdx/valid", "vérification TDX"),
+    ("/server_verification/tdx/signatureValid", "signature du quote TDX"),
+    ("/server_verification/tdx/certificateChainValid", "chaîne de certificats TDX"),
+    ("/server_verification/tdx/attestationKeyMatch", "clé d'attestation TDX"),
+];
+
+/// Exige qu'un résultat de vérification soit présent et vaille exactement `true` :
+/// un champ absent, nul ou d'un autre type est un refus (et non un succès implicite).
+fn require_true(v: &Value, path: &str, what: &str, errors: &mut Vec<String>) {
+    match v.pointer(path) {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => errors.push(format!("Venice signale un échec : {what}")),
+        _ => errors.push(format!("Venice ne confirme pas : {what} (champ « {} » absent ou invalide)", path[1..].replace('/', "."))),
+    }
+}
+
+/// Résultats de vérification renvoyés par Venice, en refus par défaut.
+///
+/// - `verified` (champ documenté par Venice) doit être présent et à `true`.
+/// - Si l'objet `server_verification` est fourni, chacun des contrôles TDX connus doit y être
+///   présent et à `true` ; l'attestation GPU NVIDIA, facultative (enclaves sans GPU), doit avoir
+///   `valid: true` dès que l'objet `nvidia` est annoncé.
+fn server_checks(v: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    require_true(v, "/verified", "vérification de l'enclave", &mut errors);
+    if !v["server_verification"].is_null() {
+        for (path, what) in TDX_SERVER_CHECKS {
+            require_true(v, path, what, &mut errors);
+        }
+        if !matches!(v.pointer("/server_verification/nvidia"), None | Some(Value::Null)) {
+            require_true(v, "/server_verification/nvidia/valid", "attestation GPU NVIDIA", &mut errors);
+        }
+    }
+    errors
+}
+
 /// Vérifie l'attestation et renvoie la clé publique de l'enclave.
+///
+/// TODO(sécurité) : la vérification DCAP locale du quote TDX n'est pas faite — signature ECDSA
+/// du quote, chaîne de certificats PCK jusqu'à la racine Intel, statut TCB / révocations — ni
+/// l'épinglage des mesures (MRTD, RTMR0-3) sur des valeurs de référence publiées. Seules les
+/// liaisons (nonce, clé, modèle) et le bit debug sont contrôlés localement : la confiance dans
+/// l'authenticité de l'enclave repose donc encore sur le service de vérification de Venice
+/// (`verified`, `server_verification`), exigé ici présent et positif.
 pub fn verify_attestation(v: &Value, nonce: &[u8; 32], model: &str) -> R<(PublicKey, Attestation)> {
     let mut errors = Vec::new();
-    if let Some(n) = v["nonce"].as_str() {
-        if n.trim_start_matches("0x").to_lowercase() != hex(nonce) {
-            errors.push("nonce de la réponse différent du nonce envoyé".to_string());
-        }
+    match v["nonce"].as_str() {
+        Some(n) if n.trim_start_matches("0x").to_lowercase() == hex(nonce) => {}
+        Some(_) => errors.push("nonce de la réponse différent du nonce envoyé".to_string()),
+        None => errors.push("nonce absent de la réponse".to_string()),
     }
-    if v["model"].as_str().is_some_and(|m| m != model) {
-        errors.push(format!("attestation d'un autre modèle ({})", v["model"].as_str().unwrap_or_default()));
+    match v["model"].as_str() {
+        Some(m) if m == model => {}
+        Some(m) => errors.push(format!("attestation d'un autre modèle ({m})")),
+        None => errors.push("modèle absent de la réponse".to_string()),
     }
-    if v["verified"].as_bool() == Some(false) {
-        errors.push("Venice signale l'échec de sa vérification de l'enclave".into());
-    }
-    let sv = &v["server_verification"];
-    for (path, what) in [
-        ("/tdx/valid", "vérification TDX"),
-        ("/tdx/signatureValid", "signature du quote TDX"),
-        ("/tdx/certificateChainValid", "chaîne de certificats TDX"),
-        ("/tdx/attestationKeyMatch", "clé d'attestation TDX"),
-        ("/nvidia/valid", "attestation GPU NVIDIA"),
-    ] {
-        if sv.pointer(path).and_then(Value::as_bool) == Some(false) {
-            errors.push(format!("Venice signale un échec : {what}"));
-        }
-    }
+    errors.extend(server_checks(v));
     let key_hex = v["signing_key"].as_str().or(v["signing_public_key"].as_str()).ok_or("aucune clé de l'enclave dans l'attestation")?;
     let model_key = public_key(key_hex)?;
+    // Adresse annoncée à part (facultative) : elle doit correspondre à la clé fournie.
+    if let Some(addr) = v["signing_address"].as_str() {
+        if addr.trim().trim_start_matches("0x").to_lowercase() != hex(&eth_address(&model_key)) {
+            errors.push("adresse de signature différente de la clé de l'enclave".to_string());
+        }
+    }
     let quote = decode_quote(v["intel_quote"].as_str().ok_or("aucun quote TDX dans l'attestation")?)?;
     if quote.len() < REPORT_DATA + 64 {
         return Err("quote TDX trop court".into());
@@ -318,6 +372,70 @@ mod tests {
         assert!(verify_attestation(&ok, &n, "autre").is_err());
         let failed = json!({ "signing_key": key, "intel_quote": fake_quote(&report, false), "server_verification": { "tdx": { "valid": false } } });
         assert!(verify_attestation(&failed, &n, "e2ee-m").is_err());
+    }
+
+    #[test]
+    fn attestation_fails_closed() {
+        let enclave = SecretKey::random(&mut OsRng);
+        let n = nonce();
+        let mut report = [0u8; 64];
+        report[..20].copy_from_slice(&eth_address(&enclave.public_key()));
+        report[32..].copy_from_slice(&Sha256::digest(n));
+        let base = json!({
+            "nonce": hex(&n),
+            "model": "e2ee-m",
+            "signing_key": hex(&uncompressed(&enclave.public_key())),
+            "intel_quote": fake_quote(&report, false),
+            "verified": true,
+        });
+        let with = |patch: Value| {
+            let mut v = base.clone();
+            for (k, x) in patch.as_object().unwrap() {
+                if x.is_null() {
+                    v.as_object_mut().unwrap().remove(k);
+                } else {
+                    v[k] = x.clone();
+                }
+            }
+            verify_attestation(&v, &n, "e2ee-m")
+        };
+        assert!(with(json!({})).is_ok());
+        // `verified`, nonce et modèle absents ou non booléens : refus, pas succès implicite.
+        assert!(with(json!({ "verified": null })).unwrap_err().contains("absent"));
+        assert!(with(json!({ "verified": "true" })).is_err());
+        assert!(with(json!({ "verified": false })).unwrap_err().contains("échec"));
+        assert!(with(json!({ "nonce": null })).is_err());
+        assert!(with(json!({ "model": null })).is_err());
+        // `server_verification` fourni : tous les contrôles TDX doivent y être à `true`.
+        let tdx = json!({ "valid": true, "signatureValid": true, "certificateChainValid": true, "attestationKeyMatch": true });
+        assert!(with(json!({ "server_verification": { "tdx": tdx } })).is_ok());
+        assert!(with(json!({ "server_verification": { "tdx": tdx, "nvidia": null } })).is_ok());
+        assert!(with(json!({ "server_verification": { "tdx": tdx, "nvidia": { "valid": true } } })).is_ok());
+        assert!(with(json!({ "server_verification": { "tdx": tdx, "nvidia": { "valid": false } } })).is_err());
+        assert!(with(json!({ "server_verification": { "tdx": tdx, "nvidia": {} } })).is_err());
+        let partial = json!({ "valid": true, "signatureValid": true });
+        let err = with(json!({ "server_verification": { "tdx": partial } })).unwrap_err();
+        assert!(err.contains("server_verification.tdx.certificateChainValid"));
+        assert!(err.contains("server_verification.tdx.attestationKeyMatch"));
+        assert!(with(json!({ "server_verification": {} })).is_err());
+        // Adresse de signature annoncée : doit être celle de la clé.
+        let addr = format!("0x{}", hex(&eth_address(&enclave.public_key())));
+        assert!(with(json!({ "signing_address": addr })).is_ok());
+        assert!(with(json!({ "signing_address": format!("0x{}", "00".repeat(20)) })).is_err());
+    }
+
+    #[test]
+    fn unhex_rejects_hostile_input() {
+        assert_eq!(unhex("0x00ff10").unwrap(), vec![0x00, 0xff, 0x10]);
+        assert_eq!(unhex("ABcd").unwrap(), vec![0xab, 0xcd]);
+        assert!(unhex("abc").is_err());
+        assert!(unhex("+f").is_err());
+        // Caractères multi-octets : erreur, et non panique sur une frontière de caractère.
+        assert!(unhex("é").is_err());
+        assert!(unhex("aé").is_err());
+        assert!(unhex("€0").is_err());
+        assert!(decrypt_with(&SecretKey::random(&mut OsRng), &"é".repeat(100)).is_err());
+        assert!(public_key("ü").is_err());
     }
 
     #[test]
