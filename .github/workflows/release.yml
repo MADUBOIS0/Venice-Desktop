@@ -8,8 +8,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Lecture seule par défaut ; écriture accordée job par job (les trois jobs gèrent la release).
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -18,11 +19,16 @@ concurrency:
 jobs:
   create-release:
     runs-on: ubuntu-latest
+    # Liste/suppression des brouillons et création de la release.
+    permissions:
+      contents: write
     outputs:
       release_id: ${{ steps.create.outputs.result }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Version et release existante
         id: version
@@ -44,7 +50,7 @@ jobs:
       - name: Création de la release (brouillon)
         id: create
         if: steps.version.outputs.exists == 'false'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           VERSION: ${{ steps.version.outputs.version }}
         with:
@@ -114,8 +120,13 @@ jobs:
           - platform: windows-latest
             args: ""
     runs-on: ${{ matrix.platform }}
+    # Envoi des installateurs dans la release (tauri-action).
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Dépendances système (Linux)
         if: matrix.platform == 'ubuntu-22.04'
@@ -123,16 +134,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libasound2-dev patchelf
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Épinglé sur la branche « stable » : le nom de branche ne sert plus d'entrée, toolchain explicite.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (2026-11-15)
         with:
+          toolchain: stable
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           key: ${{ matrix.args }}
@@ -156,7 +169,7 @@ jobs:
             echo "::notice::Clé de signature absente : mises à jour à installer manuellement."
           fi
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -170,9 +183,12 @@ jobs:
   publish:
     needs: [create-release, build]
     runs-on: ubuntu-latest
+    # Renommage/suppression d'assets, création du tag et publication de la release.
+    permissions:
+      contents: write
     steps:
       - name: Publication de la release
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         with:
