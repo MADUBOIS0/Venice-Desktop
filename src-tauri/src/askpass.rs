@@ -366,6 +366,37 @@ mod tests {
         assert!(!names_host("(root@10.0.0.5) Password: ", &expect, Some("admin")));
     }
 
+    /// Invites réelles d'OpenSSH 9.2 (mot de passe seul, puis mot de passe + TOTP via PAM),
+    /// et variantes hostiles : caractères de contrôle, espaces insécables, texte ajouté.
+    #[test]
+    fn real_and_hostile_prompts() {
+        let expect = vec!["127.0.0.1".to_string()];
+        let user = Some("mdtest");
+        for p in ["mdtest@127.0.0.1's password: ", "(mdtest@127.0.0.1) Password: "] {
+            assert!(is_password_prompt(p) && names_host(p, &expect, user), "{p}");
+        }
+        // Code 2FA : jamais le mot de passe enregistré, toujours l'utilisateur.
+        assert!(!is_password_prompt("(mdtest@127.0.0.1) Verification code: "));
+        // Confirmation de clé d'hôte : pas une invite de mot de passe.
+        assert!(!is_password_prompt("Are you sure you want to continue connecting (yes/no/[fingerprint])? "));
+        for p in [
+            "(mdtest@127.0.0.1\r) Password: ",
+            "(mdtest@127.0.0.1\u{a0}) Password: ",
+            "(mdtest@127.0.0.1)\u{a0}Password: ",
+            "mdtest@127.0.0.1\0's password: ",
+            "mdtest@127.0.0.1's password:\0",
+            "mdtest@127.0.0.1's password: x",
+            "\u{1b}[2Kmdtest@127.0.0.1's password: ",
+            "(mdtest@127.0.0.1",
+            "(mdtest@127.0.0.1)Password: ",
+            "evil@mdtest@127.0.0.1's password: ",
+            "(mdtest@127.0.0.1@evil) Password: ",
+            "mdtest@127.0.0.1:2223's password: ",
+        ] {
+            assert!(!names_host(p, &expect, user), "{p:?}");
+        }
+    }
+
     #[test]
     fn token_comparison() {
         assert!(constant_eq(b"abc", b"abc"));
