@@ -2,14 +2,14 @@
 //! dossier de projet choisi par l'utilisateur via la boîte de dialogue native.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ignore::WalkBuilder;
 use regex::Regex;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::shell::Shell;
@@ -22,6 +22,8 @@ const MAX_LINE_CHARS: usize = 2000;
 pub const MAX_LIST_ENTRIES: usize = 500;
 pub const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_OUTPUT_CHARS: usize = 30_000;
+/// Octets conservés par flux (stdout / stderr) d'une commande ; au-delà, la sortie est lue et jetée.
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Retire le préfixe « verbatim » `\\?\` que `canonicalize()` ajoute sous Windows :
 /// beaucoup de programmes (cmd.exe, scripts npm…) le refusent comme dossier courant.
@@ -61,30 +63,75 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// Partage réseau (serveur, partage) d'un préfixe Windows UNC, en minuscules
+/// (les noms UNC ne sont pas sensibles à la casse).
+fn unc_share(prefix: Prefix<'_>) -> Option<(String, String)> {
+    match prefix {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Some((server.to_string_lossy().to_lowercase(), share.to_string_lossy().to_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+/// Vrai si `p` commence par un préfixe Windows réseau ou de périphérique (`\\srv\partage`,
+/// `\\?\UNC\…`, `\\.\…`, `\\?\GLOBALROOT\…`) qui n'est pas celui du dossier de projet.
+/// Contrôle purement lexical : le simple fait d'interroger un tel chemin (`exists()`…)
+/// déclenche une authentification SMB/WebDAV et divulgue le hachage NTLM de l'utilisateur,
+/// il faut donc le refuser avant tout accès au système de fichiers.
+/// Toujours faux hors Windows (aucun préfixe n'y est reconnu).
+fn foreign_prefix(root: &Path, p: &Path) -> bool {
+    let Some(Component::Prefix(pre)) = p.components().next() else { return false };
+    let kind = pre.kind();
+    if matches!(kind, Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return false;
+    }
+    let root_kind = match root.components().next() {
+        Some(Component::Prefix(r)) => Some(r.kind()),
+        _ => None,
+    };
+    match (unc_share(kind), root_kind.and_then(unc_share)) {
+        (Some(a), Some(b)) => a != b,
+        _ => root_kind != Some(kind),
+    }
+}
+
 /// Résout un chemin relatif (ou absolu) en garantissant qu'il reste dans `root`,
 /// y compris à travers les liens symboliques.
 pub fn resolve(root: &Path, rel: &str) -> R<PathBuf> {
     let root = root.canonicalize().map_err(|e| format!("Dossier de projet introuvable : {e}"))?;
     let rel = rel.trim();
+    let denied = || format!("Accès refusé : {rel} est en dehors du dossier de projet");
     let candidate = if rel.is_empty() || rel == "." {
         root.clone()
     } else {
         let p = Path::new(rel);
+        if foreign_prefix(&root, p) {
+            return Err(denied());
+        }
         normalize(&if p.is_absolute() { p.to_path_buf() } else { root.join(p) })
     };
+    // Chemins réseau / périphériques Windows : refus avant tout accès disque.
+    if foreign_prefix(&root, &candidate) {
+        return Err(denied());
+    }
     // On remonte jusqu'au premier ancêtre existant pour suivre les liens symboliques.
+    // `symlink_metadata` (et non `exists()`, qui suit les liens) : un lien symbolique
+    // cassé n'est pas « absent ». Sinon il serait considéré comme un fichier à créer
+    // dans le projet alors que `fs::write` suivrait le lien vers sa cible extérieure.
     let mut existing = candidate.as_path();
     let mut tail = Vec::new();
-    while !existing.exists() {
+    while fs::symlink_metadata(existing).is_err() {
         tail.push(existing.file_name().ok_or("Chemin invalide")?.to_owned());
         existing = existing.parent().ok_or("Chemin invalide")?;
     }
-    let mut real = existing.canonicalize().map_err(|e| e.to_string())?;
+    // Un lien cassé (ou inaccessible) échoue ici : on refuse plutôt que de deviner sa cible.
+    let mut real = existing.canonicalize().map_err(|e| format!("Accès refusé : {rel} ({e})"))?;
     for t in tail.iter().rev() {
         real.push(t);
     }
     if !real.starts_with(&root) {
-        return Err(format!("Accès refusé : {rel} est en dehors du dossier de projet"));
+        return Err(denied());
     }
     Ok(real)
 }
@@ -314,18 +361,10 @@ pub async fn run_command(root: &Path, shell: &Shell, command: &str, timeout_secs
 
     let mut child = cmd.spawn().map_err(|e| format!("Lancement impossible : {e}"))?;
     let pid = child.id();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let read_out = async move {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b).await;
-        b
-    };
-    let read_err = async move {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b).await;
-        b
-    };
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let read_out = read_capped(stdout);
+    let read_err = read_capped(stderr);
     let run = async {
         let (o, e, status) = tokio::join!(read_out, read_err, child.wait());
         (o, e, status)
@@ -363,7 +402,35 @@ pub async fn run_command(root: &Path, shell: &Shell, command: &str, timeout_secs
         }
     };
     let status = status.map_err(|e| e.to_string())?;
-    Ok(format_output(status.code(), &o, &String::from_utf8_lossy(&e)))
+    let (o, o_cut) = o;
+    let (e, e_cut) = e;
+    let mut out = format_output(status.code(), &o, &String::from_utf8_lossy(&e));
+    if o_cut || e_cut {
+        out.push_str(&format!("\n[… sortie tronquée : au-delà de {} Mo par flux, le reste a été ignoré]", MAX_CAPTURE_BYTES / 1_048_576));
+    }
+    Ok(out)
+}
+
+/// Lit un flux jusqu'au bout en ne conservant que ses `MAX_CAPTURE_BYTES` premiers octets
+/// (vrai en second si la suite a été ignorée). Le reste est lu puis jeté : la mémoire reste
+/// bornée (`yes` jusqu'au délai max…) sans que le processus ne bloque sur un tube plein.
+async fn read_capped<Rd: AsyncRead + Unpin>(mut reader: Rd) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = MAX_CAPTURE_BYTES.saturating_sub(kept.len());
+                if n > room {
+                    truncated = true;
+                }
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+    (kept, truncated)
 }
 
 /// Résultat d'une commande pour le modèle : code de sortie puis sorties fusionnées (tronquées).
@@ -418,6 +485,73 @@ mod tests {
         }
     }
 
+    /// Un lien symbolique cassé ne doit pas être pris pour un fichier à créer :
+    /// `fs::write` suivrait le lien vers sa cible hors du projet.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_refused() {
+        let d = tmp();
+        let dehors = std::env::temp_dir().join(format!("md-ws-dehors-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dehors).unwrap();
+        let cible = dehors.join("authorized_keys");
+        std::os::unix::fs::symlink(&cible, d.join("notes.md")).unwrap();
+        assert!(resolve(&d, "notes.md").is_err());
+        assert!(write_file(&d, "notes.md", "pwned").is_err());
+        assert!(!cible.exists());
+        // Lien cassé utilisé comme dossier intermédiaire.
+        std::os::unix::fs::symlink(dehors.join("absent"), d.join("dossier")).unwrap();
+        assert!(resolve(&d, "dossier/x.txt").is_err());
+        assert!(write_file(&d, "dossier/x.txt", "pwned").is_err());
+        assert!(!dehors.join("absent").exists());
+        // Les liens internes valides et les nouveaux fichiers restent autorisés.
+        std::os::unix::fs::symlink(d.join("src"), d.join("alias")).unwrap();
+        assert!(resolve(&d, "alias/main.rs").is_ok());
+        assert!(write_file(&d, "a/b/nouveau.txt", "ok").is_ok());
+        assert_eq!(fs::read_to_string(d.join("a/b/nouveau.txt")).unwrap(), "ok");
+    }
+
+    /// Chemins réseau / périphériques Windows refusés sans accès disque (fuite NTLM).
+    #[cfg(windows)]
+    #[test]
+    fn unc_paths_are_refused_lexically() {
+        let d = tmp();
+        for p in [
+            r"\\attacker\share\x",
+            r"//attacker/share/x",
+            r"\\?\UNC\attacker\share\x",
+            r"\\.\pipe\x",
+            r"\\.\UNC\attacker\share\x",
+            r"\\?\GLOBALROOT\Device\Mup\attacker\share\x",
+        ] {
+            assert!(resolve(&d, p).is_err(), "{p}");
+        }
+        // Contrôle lexical seul (aucun accès réseau) : même partage que le projet → accepté.
+        let unc_root = Path::new(r"\\?\UNC\srv\Share\projet");
+        assert!(!foreign_prefix(unc_root, Path::new(r"\\SRV\share\projet\x")));
+        assert!(!foreign_prefix(unc_root, Path::new(r"\\?\UNC\srv\share\projet\x")));
+        assert!(foreign_prefix(unc_root, Path::new(r"\\autre\share\projet\x")));
+        assert!(foreign_prefix(unc_root, Path::new(r"\\.\pipe\x")));
+        let disk_root = Path::new(r"\\?\C:\projet");
+        assert!(!foreign_prefix(disk_root, Path::new(r"C:\Windows\win.ini")));
+        assert!(!foreign_prefix(disk_root, Path::new(r"\\?\C:\projet\x")));
+        assert!(!foreign_prefix(disk_root, Path::new("src/main.rs")));
+        assert!(foreign_prefix(disk_root, Path::new(r"\\srv\share\x")));
+        // Les chemins locaux du projet fonctionnent toujours.
+        assert!(resolve(&d, "src/main.rs").is_ok());
+        assert!(resolve(&d, r"src\main.rs").is_ok());
+    }
+
+    #[tokio::test]
+    async fn captured_output_is_capped() {
+        let data = vec![b'a'; MAX_CAPTURE_BYTES + 100_000];
+        let (kept, cut) = read_capped(&data[..]).await;
+        assert_eq!(kept.len(), MAX_CAPTURE_BYTES);
+        assert!(cut);
+        let (kept, cut) = read_capped(&b"court"[..]).await;
+        assert_eq!(kept, b"court");
+        assert!(!cut);
+    }
+
     #[test]
     fn edit_requires_unique_match() {
         let d = tmp();
@@ -455,6 +589,8 @@ mod tests {
         assert!(out.contains("err"));
         let err = run_command(&d, &sh, "sleep 5", 1, Arc::new(Notify::new())).await.unwrap_err();
         assert!(err.contains("Délai"));
+        let big = run_command(&d, &sh, "yes | head -c 3000000", 30, Arc::new(Notify::new())).await.unwrap();
+        assert!(big.contains("Code de sortie : 0") && big.contains("sortie tronquée"), "{big}");
     }
 
     /// Exécuté par la CI Windows : chaque shell disponible doit lancer une commande
