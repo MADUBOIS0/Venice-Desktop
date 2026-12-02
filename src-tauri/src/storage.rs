@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -11,6 +12,18 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 type R<T> = Result<T, String>;
+
+/// Sérialise les read-modify-write des fichiers partagés (index des conversations, journal de
+/// consommation, dossiers autorisés) : plusieurs agents écrivent en parallèle, il ne faut donc
+/// jamais relire puis réécrire un fichier sans tenir ce verrou, sinon une écriture en écraserait
+/// une autre (perte d'historique ou de comptage).
+static STORAGE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Verrou global du stockage. Les fonctions appelées sous ce verrou (`read_index`,
+/// `rebuild_index`, `load_usage`…) ne le reprennent jamais, pour éviter tout deadlock.
+fn lock_storage() -> std::sync::MutexGuard<'static, ()> {
+    STORAGE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -378,6 +391,7 @@ pub fn has_sealed_files(app: &AppHandle) -> R<bool> {
 
 /// (Dé)chiffre les fichiers existants selon l'état du chiffrement. Renvoie le nombre de fichiers convertis.
 pub fn reseal_all(app: &AppHandle) -> R<usize> {
+    let _lock = lock_storage();
     let want = crate::vault::enabled();
     let mut n = 0;
     for p in secret_files(app)? {
@@ -453,6 +467,7 @@ fn read_index(app: &AppHandle) -> R<Vec<ConversationSummary>> {
 }
 
 pub fn list_conversations(app: &AppHandle) -> R<Vec<ConversationSummary>> {
+    let _lock = lock_storage();
     let mut idx = read_index(app)?;
     idx.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     Ok(idx)
@@ -504,6 +519,7 @@ pub fn gallery(app: &AppHandle) -> R<Vec<GalleryItem>> {
 
 pub fn save_conversation(app: &AppHandle, c: &Conversation) -> R<()> {
     check_id(&c.id)?;
+    let _lock = lock_storage();
     write_secret_json(&conv_dir(app)?.join(format!("{}.json", c.id)), c)?;
     let mut idx = read_index(app)?;
     idx.retain(|s| s.id != c.id);
@@ -546,6 +562,7 @@ pub fn search_conversations(app: &AppHandle, query: &str) -> R<Vec<SearchHit>> {
 
 pub fn delete_conversation(app: &AppHandle, id: &str) -> R<()> {
     check_id(id)?;
+    let _lock = lock_storage();
     let path = conv_dir(app)?.join(format!("{id}.json"));
     if path.exists() {
         // Médias de la conversation (vidéos, musiques) supprimés avec elle.
@@ -585,6 +602,7 @@ pub fn load_workspaces(app: &AppHandle) -> Vec<String> {
 }
 
 pub fn add_workspace(app: &AppHandle, path: &str) -> R<Vec<String>> {
+    let _lock = lock_storage();
     let path = &crate::workspace::normalize_workspace(path);
     let mut list = load_workspaces(app);
     list.retain(|p| p != path);
@@ -595,6 +613,7 @@ pub fn add_workspace(app: &AppHandle, path: &str) -> R<Vec<String>> {
 }
 
 pub fn remove_workspace(app: &AppHandle, path: &str) -> R<Vec<String>> {
+    let _lock = lock_storage();
     let path = &crate::workspace::normalize_workspace(path);
     let mut list = load_workspaces(app);
     list.retain(|p| p != path);
@@ -620,6 +639,7 @@ pub fn load_usage(app: &AppHandle) -> UsageLog {
 }
 
 pub fn record_usage(app: &AppHandle, day: &str, model: &str, counts: [u64; 4]) -> R<()> {
+    let _lock = lock_storage();
     let [prompt, completion, cached, cache_write] = counts;
     let mut log = load_usage(app);
     let e = log.entry(day.to_owned()).or_default().entry(model.to_owned()).or_default();

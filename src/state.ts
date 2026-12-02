@@ -1,5 +1,5 @@
 // État partagé de l'interface : éléments du DOM, conversation ouverte, brouillon et options effectives.
-import type { ConversationSummary, Conversation, InstructionFile, Kind, McpServerStatus, MediaMode, ModelInfo, PermissionMode, ProjectContext, Risk, Settings, TextFile, ToolContext, UpdateInfo } from "./api";
+import type { ConversationSummary, Conversation, InstructionFile, Kind, McpServerStatus, MediaMode, ModelInfo, PermissionMode, ProjectContext, Risk, Settings, Task, TextFile, ToolContext, UpdateInfo } from "./api";
 import { systemPrompt, type Platform } from "./agent";
 import { parseRemote } from "./ssh-ui";
 import { findProject, projectChars } from "./projects-ui";
@@ -93,6 +93,48 @@ export interface Draft {
   media?: MediaMode | "";
 }
 
+/** L'état d'une exécution en cours, détaché de la conversation affichée. */
+export interface RunState {
+  id: string;
+  convId: string;
+  taskId?: string;
+  startedAt: number;
+  busy: { requestId: string; msgId: string; stopped: boolean; extra?: string[] } | null;
+  activity: Activity | null;
+  /** Décisions d'approbation en attente, propres à ce run. */
+  approvals: Map<string, (d: "allow" | "always" | "deny") => void>;
+  lastRun: RunOutcome | null;
+}
+
+/** Décision d'approbation d'un outil, en attente de choix dans une carte. */
+export type ApprovalResolve = (d: "allow" | "always" | "deny") => void;
+
+export const uid = () => crypto.randomUUID();
+
+/** Approbations vides : renvoyées quand aucune conversation n'est affichée. */
+const EMPTY_APPROVALS = new Map<string, ApprovalResolve>();
+
+/** Exécution en cours (ou passée) d'une conversation, si elle existe. */
+export const runFor = (convId: string): RunState | undefined => state.runs.get(convId);
+
+/** Crée (au besoin) et renvoie l'état d'exécution d'une conversation. */
+export const ensureRun = (convId: string): RunState => {
+  let r = state.runs.get(convId);
+  if (!r) {
+    r = {
+      id: uid(),
+      convId,
+      startedAt: Date.now(),
+      busy: null,
+      activity: null,
+      approvals: new Map(),
+      lastRun: null,
+    };
+    state.runs.set(convId, r);
+  }
+  return r;
+};
+
 export const state = {
   settings: null as unknown as Settings,
   platform: { os: "linux", shell: "sh", shellPath: "", shellGuidance: "", version: "", venice: true, nativeSearch: true },
@@ -113,8 +155,6 @@ export const state = {
   mode: "chat" as Kind,
   current: null as Conversation | null,
   draft: { webSearch: false, mcp: true, permissionMode: "ask" } as Draft,
-  /** Exécution en cours (génération ou outil). */
-  busy: null as { requestId: string; msgId: string; stopped: boolean; extra?: string[] } | null,
   pending: { images: [] as string[], files: [] as TextFile[] },
   selectedModel: "",
   selectedImageModel: "",
@@ -132,9 +172,33 @@ export const state = {
     return this.mediaMode === "image";
   },
   risks: new Map<string, Risk>(),
-  approvals: new Map<string, (d: "allow" | "always" | "deny") => void>(),
-  activity: null as Activity | null,
-  lastRun: null as RunOutcome | null,
+  /**
+   * Exécutions en cours par conversation. L'état partagé reste accessible via les accesseurs
+   * `busy`/`approvals`/`activity`/`lastRun` (liés à la conversation affichée), mais chaque
+   * conversation a son propre run, ce qui permet à plusieurs agents de tourner en parallèle.
+   */
+  runs: new Map<string, RunState>(),
+  get busy() {
+    return state.current ? runFor(state.current.id)?.busy ?? null : null;
+  },
+  set busy(v) {
+    if (state.current) ensureRun(state.current.id).busy = v;
+  },
+  get approvals() {
+    return state.current ? ensureRun(state.current.id).approvals : EMPTY_APPROVALS;
+  },
+  get activity() {
+    return state.current ? runFor(state.current.id)?.activity ?? null : null;
+  },
+  set activity(v) {
+    if (state.current) ensureRun(state.current.id).activity = v;
+  },
+  get lastRun() {
+    return state.current ? runFor(state.current.id)?.lastRun ?? null : null;
+  },
+  set lastRun(v) {
+    if (state.current) ensureRun(state.current.id).lastRun = v;
+  },
   update: null as UpdateInfo | null,
   /** Projet affiché dans la barre latérale ("" = toutes les conversations). */
   projectFilter: "",
@@ -145,8 +209,6 @@ export const state = {
   /** Fichiers de référence préparés pour la dernière question, par conversation. */
   projectCtx: new Map<string, ProjectContext>(),
 };
-
-export const uid = () => crypto.randomUUID();
 
 /** Plateforme vue par l'agent : la machine locale, ou le serveur SSH du dossier de projet. */
 function platformFor(conv: Conversation): Platform {
@@ -227,3 +289,6 @@ export const toolCtx = (c: Conversation): ToolContext => ({
 });
 
 export const maxContext = (model: string) => state.models.find((m) => m.id === model)?.maxContextLength ?? null;
+
+/** Tâches d'une conversation (une par exécution en cours ou terminée), pour le panneau des tâches. */
+export const tasksOf = (conv: Conversation): Task[] => conv.tasks ?? [];

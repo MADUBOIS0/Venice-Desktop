@@ -1,0 +1,333 @@
+# Exécution parallèle de plusieurs agents — document de conception (brouillon v2)
+
+> Statut : **brouillon validé** — décisions actées (voir §5), implémentation en cours sur
+> `feat/multi-agent`. Aucun changement sur `main` avant validation.
+
+## Décisions actées (récap)
+
+1. **Périmètre : tout.** Chat, agent de code, images, vidéo, musique, transformation,
+   transcription — toutes les exécutions peuvent tourner en parallèle.
+2. **Conscience mutuelle : d'abord le parallélisme** (option C). Le « bulletin partagé » et
+   l'« orchestrateur + délégation » (option B) viendront dans des branches alternatives plus
+   tard — le modèle de données ci-dessous réserve leur emplacement.
+3. **UI : les tâches continuent en arrière-plan** pendant la navigation (badges/counts,
+   panneau des tâches actives), pas de mode « écran bloqué sur le run ».
+4. **Conflits de fichiers/git : l'agent les gère** (relire avant d'écrire, détection git).
+   Pas de verrou de fichier au MVP ; à réévaluer si l'expérience le justifie.
+5. **Une tâche = un sous-ensemble d'une conversation**, et il faut que **les deux** soient
+   possibles : plusieurs tâches dans la même conversation, et plusieurs conversations en
+   parallèle (chacune avec ses tâches).
+
+---
+
+## 1. État des lieux (pourquoi ce n'est pas trivial)
+
+### 1.1 Côté frontend — l'application est « mono-run »
+
+L'interface entière repose sur un état global **unique** dans `src/state.ts` :
+
+```ts
+current: null as Conversation | null,   // UNE seule conversation ouverte
+busy: null as { requestId; msgId; stopped; extra? } | null,  // UNE seule exécution
+activity: Activity | null,              // UNE seule barre d'activité
+lastRun: RunOutcome | null,             // UN seul bilan
+approvals: Map<tcId, resolve>,          // approbations globales (pas par run)
+pending: { images; files },             // pièces jointes du « prochain » envoi
+```
+
+La boucle d'agent (`src/run.ts`) est écrite contre ces globaux :
+
+- `runAgent()` (l. 501) et `runMediaJob()` (l. 652) lisent `state.current` et écrivent
+  `state.busy` / `state.activity` / `state.lastRun`.
+- `streamTurn()` (l. 281), `runToolCalls()` (l. 413), `compact()` (l. 243), `stop()` (l. 807)
+  s'appuient sur `state.busy?.stopped`, `state.approvals`, `state.activity`.
+- Le rendu dépend aussi de ces globaux : `thread.ts` (l. 115, 136 « streaming », boutons
+  d'action gérés par `state.busy`), `sidebar.ts` (l. 45 badge actif/running, l. 185 arrêt),
+  `chrome.ts` (l. 411 `is-streaming`, bouton envoyer/arrêter), `main.ts` (Échap → `stop()`),
+  `voice-ui.ts` (`waitIdle` = `while (state.busy) …`), `updates-ui.ts` (l. 51 blocage).
+
+**Conclusion** : « plusieurs tâches en parallèle » = remplacement de ces **5 singleton
+globaux** par une collection d'exécutions, puis adaptation de tous les consommateurs. C'est le
+gros du travail (et le plus risqué). Le backend, lui, est déjà presque prêt (cf. 1.2).
+
+### 1.2 Côté backend Rust — la concurrence réseau existe déjà
+
+- `chat_stream` (`lib.rs` l. 362) et `run_tool` (l. 430) sont **déjà parallélisables** : chaque
+  requête possède son `request_id` → `Arc<Notify>` indépendant dans la map `Streams`.
+  Deux appels `api.chat`/`api.runTool` simultanés fonctionnent aujourd'hui (la clé API est
+  partagée, ce qui est acceptable).
+- Pièges réseau à traiter :
+  - **Clé de cache** : `cacheKey: conv.id` (`run.ts` l. 302, 384). Deux runs sur la **même**
+    conversation se marcheraient sur la clé de cache Venice. Il faudra un `cacheKey` par
+    tâche/run.
+  - **MCP** : `McpManager` est un singleton partagé (connexions stdio/HTTP réutilisées). Le
+    multiplexage des requêtes est déjà géré par `pending` par id ; à vérifier sous charge
+    réelle, notamment pour un même serveur sollicité par deux agents.
+  - **E2EE** : sessions mises en cache par modèle (thread-safe déjà) ; pas de blocage.
+
+### 1.3 Persistance — le vrai point dur
+
+`storage.rs` fait des **read-modify-write sans verrou** :
+
+```rust
+pub fn save_conversation(app, c) {          // l. 505
+  write_secret_json(&conv_dir(app)?.join("<id>.json"), c)?; // écriture du fichier
+  let mut idx = read_index(app)?;           // lecture de index.json
+  idx.retain(|s| s.id != c.id);             // modification
+  idx.push(c.into());                       //
+  write_secret_json(&index_path(app)?, &idx) // réécriture
+}
+```
+
+Deux `save_conversation` concurrents (même conversation **ou** deux conversations différentes)
+peuvent **écraser l'`index.json`** de l'autre (perte d'entrée dans la liste), et deux runs sur
+la même conversation se disputeraient `conv.json` (dernier écrivain gagne).
+
+**Prérequis réseau/storage** : verrou (mutex) autour du cycle
+`index.json` + fichier par conversation, ou réécriture de l'index en « merge » atomique. C'est
+nécessaire **même pour deux tâches sur deux conversations distinctes**.
+
+### 1.4 Modèle de données actuel : `Conversation` linéaire
+
+```ts
+interface Conversation {
+  messages: Message[];        // fil UNIQUE, linéaire
+  compaction?: { summary; upto; at };  // résumé des messages < upto
+  // …
+}
+interface Message {
+  branches?: { content; …; tail: Message[] }[];  // versions (édition/régénération)
+  branch?: number;
+}
+```
+
+Tout le code lit un fil unique : `toApiMessages()` (`agent.ts` l. 110), `renderConversation()`
+(`thread.ts` l. 254), `rerenderMessage()` (l. 269), `conversationUsage()` et `contextTokens()`
+(`usage.ts`), la recherche `branches.ts`, l'export Markdown. Le concept « sous-ensemble de
+conversation » n'existe pas aujourd'hui (à part l'arbre `branches`, qui porte sur des
+*versions* d'un même échange, pas sur des *tâches* simultanées).
+
+### 1.5 Décision de modélisation : approche additive (pas de rupture de schéma)
+
+Plutôt que de remplacer `messages[]` par un arbre `items[]` (réécriture complète du rendu, de
+l'export, de la recherche et de l'usage — très risquée), on **conserve le fil linéaire
+`messages[]`** et on attache les sous-ensembles par référence :
+
+```ts
+interface Message {
+  // … existants …
+  taskId?: string;      // le message appartient à cette tâche (sous-ensemble du fil)
+}
+
+interface Conversation {
+  messages: Message[];  // INCHANGÉ : fil unique, ordre chronologique
+  tasks?: Task[];       // NOUVEAU : métadonnées des sous-ensembles (optionnel)
+}
+```
+
+Conséquences :
+
+- **Migration triviale** : un ancien fichier sans `tasks` ni `taskId` reste valide à l'identique
+  (tous les messages sont « hors tâche », comportement actuel). Aucune conversion nécessaire.
+- Le rendu, l'export, la recherche, l'usage et le branchement continuent de parcourir
+  `messages[]` ; on ajoute seulement un **regroupement visuel** par tâche (blocs dans le fil).
+- `toApiMessages(task)` envoie les messages **antérieurs** au point de départ de la tâche
+  (contexte partagé de la conversation) + le fil complet de la tâche. Un agent « voit » donc ce
+  qui s'est passé avant lui, sans recevoir les messages des tâches parallèles en cours.
+
+---
+
+## 2. Conception proposée
+
+### 2.0 Principe général
+
+Transformer « l'exécution » en objet **par run**, détaché de l'*élément affiché* :
+
+```ts
+interface RunState {
+  id: string;                 // = request id principal du run
+  taskId: string;             // sous-ensemble visé dans la conversation
+  convId: string;
+  busy: { requestId; msgId; stopped; extra? };
+  activity: Activity | null;
+  approvals: Map<string, decision>;
+  outcome: RunOutcome | null;
+  startedAt: number;
+}
+export const state = {
+  // …
+  runs: new Map<string, RunState>(),       // 1 run actif par tâche (voir modèle)
+  activeCount: number,
+  // reliquats de compatibilité, lus via accesseurs :
+  get busy(): RunState["busy"] | null,     // run de l'élément affiché
+  get activity(): Activity | null,
+  get lastRun(): RunOutcome | null,
+}
+```
+
+- `runAgent(task)` / `runMediaJob(task)` reçoivent la **tâche** (plus `state.current`) et
+  créent leur `RunState` ; toute la boucle (steps, outils, approbations, compaction, activité,
+  stop) lit/écrit **son** `RunState`.
+- `saveCurrent()`, `compact()`, `streamTurn()`, `runToolCalls()` sont paramétrés par
+  `conv`/`task`/`run` au lieu des globaux.
+- L'UI affiche la **tâche sélectionnée** (dans la conversation ouverte) ; les autres exécutions
+  continuent en arrière-plan.
+
+### 2.1 Tâche = sous-ensemble de conversation (décision 5)
+
+Modèle **additif** (aucune rupture du schéma existant), cf. §1.5 :
+
+```ts
+interface Task {
+  id: string;
+  title: string;                   // objectif court (libellé sidebar/panneau)
+  status: "running" | "waiting" | "done" | "stopped" | "error";
+  createdAt: number;
+  updatedAt: number;
+  /** Point de départ dans le fil : les messages < fromIndex forment le contexte partagé. */
+  fromIndex: number;
+  summary?: string;                // bilan produit à la fin (synthèse)
+  parentTaskId?: string;           // réservé : délégation (option B)
+  // bulletin de conscience (branche alternative plus tard) :
+  // journal?: string;             // contenu du .venice/tasks/<id>.md
+  // deps?: string[];              // tâches dont celle-ci attend le résultat
+}
+
+interface Message {
+  // … existants inchangés …
+  taskId?: string;                 // rattachement du message à une tâche (optionnel)
+}
+
+interface Conversation {
+  messages: Message[];             // INCHANGÉ : fil linéaire, ordre chronologique
+  tasks?: Task[];                  // NOUVEAU (optionnel) : métadonnées des sous-ensembles
+}
+```
+
+- L'**appartenance** d'un message à une tâche est portée par `Message.taskId` ; `Task.fromIndex`
+  est juste un accélérateur (les messages d'une tâche = ceux dont `taskId === task.id`, il n'y
+  a pas de duplication).
+- **Plusieurs tâches dans la même conversation** : chaque tâche est un **sous-ensemble
+  contigu** du fil, chacun avec sa propre boucle, sa propre activité et son propre `RunState`.
+  Le fil reste un seul `messages[]` ; on ajoute seulement un **regroupement visuel** (les
+  messages d'une même tâche forment un bloc).
+- **Plusieurs conversations en parallèle** : chacune a ses tâches ; la sidebar badge les
+  conversations qui ont des tâches actives.
+- **`toApiMessages(task)`** : envoie les messages **antérieurs** au `fromIndex` (contexte
+  partagé de la conversation) **puis les messages de la tâche**. Un agent d'une tâche voit donc
+  ce qui s'est passé avant le lancement, sans recevoir en continu les messages des tâches
+  parallèles (ils ne seront visibles que via leurs `summary`, lors d'une future étape
+  « bulletin » — décision 2).
+- **`renderConversation()` / `rerenderMessage()`** : continuent de parcourir `messages[]` ;
+  le regroupement par tâche est un simple habillage (bordures/listes) détecté à partir de
+  `message.taskId`, sans toucher au moteur de rendu.
+- **Usage/contexte/export/recherche** : restent inchangés (ils lisent déjà `messages[]`) ;
+  `contextTokens()` peut optionnellement évaluer la fenêtre de la tâche affichée.
+
+**Migration** : aucune nécessaire — un fichier sans `tasks`/`taskId` se comporte exactement
+comme avant. Au premier lancement d'une *nouvelle* tâche dans une conversation, on crée
+`Conversation.tasks` et on marque les messages concernés.
+
+### 2.2 Plusieurs tâches en parallèle (MVP — décisions 1 et 3)
+
+- **Chat** : même boucle que l'agent de code (limite d'étapes réduite). Une question posée
+  pendant qu'une autre tourne crée une **nouvelle tâche** dans la même conversation (deux
+  réponses simultanées dans le fil), ou attend (configurable).
+- **Générations** (image, vidéo, musique, transformation) : `runMediaJob` devient une tâche
+  comme les autres — une génération peut tourner pendant qu'on discute ailleurs.
+- **Transcription de fichiers / dictée vocale** (`audio.rs`, `voice-ui.ts`) : restent des
+  **opérations uniques (bloquantes)** au MVP — décision 4. Le code doit simplement admettre
+  l'état « occupé » global de ces opérations (elles attendent la fin de leur propre flux, pas
+  des autres tâches).
+- **UI** :
+  - Sidebar : badge « en cours » par conversation active + compteur global ; ordre de tri
+    optionnel « tâches actives d'abord ».
+  - **Panneau « tâches »** : liste des tâches actives (toutes conversations confondues) avec
+    mini-état (phase, durée), bouton « ouvrir »/« arrêter ». C'est le point d'entrée
+    arrière-plan (décision 3) : on navigue librement, le panneau rappelle ce qui tourne.
+  - Barre d'activité : rendue pour la **tâche sélectionnée** ; un indicateur global « N tâches
+    en cours » dans la topbar saute à la prochaine tâche active.
+  - `Échap` / bouton « stop » arrête la **tâche sélectionnée** (décision 3) ; le panneau
+    « tâches » expose un bouton « tout arrêter ».
+  - Approbations : chaque carte d'outil reste liée à **son** run ; une **file d'attente
+    « approbations en attente »** (badge sur le panneau tâches) est prévue pour gérer deux
+    agents qui attendent simultanément.
+  - Mode vocal (`voice-ui.ts`) : « attendre la fin de la tâche affichée » plutôt que
+    `state.busy` global.
+  - Mises à jour (`updates-ui.ts`) : autoriser l'installation quand *aucune* tâche ne tourne
+    (au lieu d'un seul `state.busy`).
+
+### 2.3 Conscience mutuelle (décision 2 — différée, mais préparée)
+
+En **première itération : rien d'autre que le parallélisme.** La fondation (réservée dans le
+modèle) pour les branches futures :
+
+- **Bulletin partagé (branche alt. A)** : chaque tâche de code écrit/actualise
+  `.venice/tasks/<taskId>.md` (état, ce qu'elle fait, fichiers touchés, décisions) ; à chaque
+  étape un agent lit un **résumé court des autres tâches actives** et l'injecte dans l'invite
+  système. → conscience de base (quasi gratuite une fois `Task.summary`/`Task.journal` en
+  place).
+- **Orchestrateur + délégation (branche alt. B)** : un run « chef » lance des sous-agents
+  (chacun = une `Task` avec `parentTaskId`), attend leurs résultats, les synthétise. Réutilise
+  les primitives du 2.0/2.1 (chaque sous-agent = un `RunState` + une `Task`).
+
+### 2.4 Conflits de fichiers / git (décision 4)
+
+- Pas de verrou. Deux agents qui éditent le même fichier sont possibles ; l'agent relit avant
+  d'écrire (comportement déjà promu dans le prompt système) et le panneau git
+  (`git-ui.ts`) reflète les modifs de tous les agents (le `scheduleGitRefresh()` existant est
+  déjà global — compatible).
+- Chaque tâche peut être lancée sur sa **propre branche git** (option future, documentée) pour
+  réduire les collisions.
+- La politique d'approbation (`Tout demander` / `Modifs auto` / `Autonome`) reste **par
+  conversation** (contrôle granulaire des sous-tâches).
+
+### 2.5 Budget / usage
+
+- Le suivi est déjà global (`api.recordUsage`, `checkBudget`, budget mensuel). Rien à changer :
+  chaque run incrémente le journal global ; protection contre les doubles alertes en cas de
+  multiples fins simultanées.
+
+---
+
+## 3. Plan de travail (esquisse)
+
+1. **Branche** : créer `feat/multi-agent` depuis `main`.
+2. **Backend — storage** : sérialiser les écritures (`index.json` + fichier conversation) via un
+   mutex global (ou par conversation) dans `storage.rs` ; adapter `list/index` à la lecture
+   tolérante `messages` → `items`/`tasks` (migration). Tests Rust.
+3. **Modèle de données frontend** : types `Task`/`ThreadItem`, `state.runs`, accesseurs de
+   compatibilité ; migration des conversations à l'ouverture.
+4. **Recâblage de la boucle** : `runAgent`/`runMediaJob`/`runToolCalls`/`compact`/`stop` sur
+   `RunState` + `Task` ; `toApiMessages` multi-tâches (contexte conversation + fil tâche).
+5. **Rendu** : `renderConversation`/`rerenderMessage` sur `items` ; cartes de tâches
+   (ouvertes/réduites) ; badges sidebar ; panneau « tâches » ; approbations par run.
+6. **Cache clé par run** (et points réseau du 1.2).
+7. **Générations, chat, transformation, vocal** : migration des exécutions restantes.
+8. **Tests** : e2e multi-tâches (mock Venice) ; `npm run build`, `cargo clippy`, `cargo test`,
+   `npm run test:e2e`.
+
+## 4. Risques majeurs
+
+- **Régressions UI** : 5 globaux remplacés + fil linéaire → `items`. Surface de modification la
+  plus importante du projet ; à faire par étapes testables (d'abord `RunState` sans changer le
+  rendu, puis `items`, puis le panneau).
+- **Courses de persistance** : priorité n°1 au niveau storage, sinon perte d'historique
+  (écrasements d'`index.json` / `conv.json` entre tâches simultanées).
+- **Écritures concurrentes sur le worktree** : conflits git/fichiers inévitables sans locking —
+  accepté (décision 4), à surveiller (peut dégrader la confiance des agents dans leurs edits).
+- **Cost / contexte** : plusieurs agents simultanés x tokens = budget mensuel atteint plus
+  vite ; l'alerte existe déjà, mais l'utilisateur doit en être conscient.
+- **MCP partagé sous charge** : un serveur unique sollicité par N agents — à éprouver
+  (timeouts, stdio bloquant). Vérifier le multiplexage de `mcp.rs` en conditions réelles.
+
+## 5. Décisions de cadrage (validées)
+
+1. **Migration du format** : lecture tolérante (`messages` absorbé en `items`), écriture
+   systématique au nouveau format (option 3). ✅
+2. **Tâche d'une conversation Chat** : une nouvelle question pendant qu'une réponse tourne
+   crée une **tâche parallèle** (deux réponses dans le fil). ✅
+3. **Arrêt (Échap / stop)** : arrête la **tâche sélectionnée** ; le panneau « tâches » expose
+   un bouton « tout arrêter ». ✅
+4. **Transcription de fichiers / dictée vocale** : restent des **opérations uniques
+   (bloquantes)** au MVP. ✅
