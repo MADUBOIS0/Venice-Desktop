@@ -1707,4 +1707,172 @@ mod tests {
         let c = json!({ "now": now, "collateral": collateral });
         std::fs::write(dir.join("intel-collateral.json"), serde_json::to_string_pretty(&c).unwrap()).unwrap();
     }
+
+    /// Faux serveur HTTP local (127.0.0.2) : répond `status`/`body` à chaque requête et
+    /// renvoie l'URL de base ainsi que les requêtes reçues (ligne de requête et en-têtes).
+    async fn fake_server(status: &'static str, body: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let base = format!("http://127.0.0.2:{}/api/v1", listener.local_addr().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap_or(0);
+                log.lock().unwrap().push(String::from_utf8_lossy(&req[..n]).into_owned());
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    /// Point d'attestation en erreur ou hostile : toujours une erreur, jamais une session.
+    #[tokio::test]
+    async fn attestation_endpoint_errors_fail_closed() {
+        // Build de test : le faux serveur (127.0.0.2) est traité comme l'API Venice ; la
+        // dérogation DCAP de l'enclave simulée n'est PAS active.
+        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.2");
+        assert!(!crate::e2ee::insecure_dcap_bypass());
+        let nonce = crate::e2ee::nonce();
+        let nh = crate::e2ee::nonce_hex(&nonce);
+        assert!(attestation("https://exemple.org/api/v1", "k", "e2ee-m", &nh).await.unwrap_err().contains("API Venice"));
+        for status in ["500 Internal Server Error", "401 Unauthorized", "404 Not Found", "302 Found"] {
+            let (base, _) = fake_server(status, br#"{"error":"non"}"#.to_vec()).await;
+            assert!(attestation(&base, "k", "e2ee-m", &nh).await.is_err(), "{status}");
+        }
+        let (base, _) = fake_server("200 OK", b"<html>pas du JSON</html>".to_vec()).await;
+        assert!(attestation(&base, "k", "e2ee-m", &nh).await.is_err());
+        // Réponse 200 mais attestation vide, quote illisible, ou quote simulé non signé :
+        // refusés par le chemin de l'application (`verify_enclave`), sans aucune requête à Intel.
+        let fake_quote = format!("{}{}", "00".repeat(4), "81000000".to_owned() + &"00".repeat(700));
+        for body in [json!({}), json!({ "intel_quote": "zz" }), json!({ "intel_quote": "00".repeat(5000) }), json!({ "intel_quote": fake_quote })] {
+            let (base, seen) = fake_server("200 OK", body.to_string().into_bytes()).await;
+            let v = attestation(&base, "k", "e2ee-m", &nh).await.unwrap();
+            assert!(crate::verify_enclave(&v, &nonce, "e2ee-m").await.is_err(), "{body}");
+            // Seuls le modèle et le nonce sont envoyés au point d'attestation.
+            let req = seen.lock().unwrap()[0].clone();
+            let line = req.lines().next().unwrap();
+            assert_eq!(line, format!("GET /api/v1/tee/attestation?model=e2ee-m&nonce={nh} HTTP/1.1"));
+        }
+    }
+
+    /// Flux E2EE servi par `body` : (résultat de `chat_stream`, événements émis en JSON).
+    async fn run_e2ee_stream(session: &crate::e2ee::Session, body: String) -> (Result<(), String>, Vec<String>) {
+        let (base, _) = fake_server("200 OK", body.into_bytes()).await;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let channel: Channel<StreamEvent> = Channel::new(move |b| {
+            let s = match b {
+                tauri::ipc::InvokeResponseBody::Json(s) => s,
+                tauri::ipc::InvokeResponseBody::Raw(r) => String::from_utf8_lossy(&r).into_owned(),
+            };
+            sink.lock().unwrap().push(s);
+            Ok(())
+        });
+        let req = ChatRequest {
+            model: "e2ee-m".into(),
+            messages: vec![msg("user", "Question privée")],
+            temperature: None,
+            max_tokens: None,
+            tools: vec![],
+            tool_choice: None,
+            web_search: false,
+            reasoning_effort: None,
+            character_slug: None,
+            e2ee: true,
+            cache_key: None,
+        };
+        let opts = VeniceOptions { web_search_mode: "auto", include_system_prompt: false, e2ee: Some(session) };
+        let r = chat_stream(&base, "k", req, &opts, &channel, Arc::new(Notify::new())).await;
+        let ev = events.lock().unwrap().clone();
+        (r, ev)
+    }
+
+    /// Flux E2EE hostile (relais Venice) : tout morceau non chiffré, mal formé, chiffré pour
+    /// une autre clé, ou porteur d'outils/citations est refusé ou ignoré, jamais affiché.
+    #[tokio::test]
+    async fn hostile_e2ee_streams_are_rejected() {
+        use k256::SecretKey;
+        let session = crate::e2ee::Session::new(
+            SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
+        );
+        let me = session.secret.public_key();
+        let enc = |s: &str| crate::e2ee::encrypt_for(&SecretKey::random(&mut aes_gcm::aead::OsRng), &me, s).unwrap();
+        let other = SecretKey::random(&mut aes_gcm::aead::OsRng).public_key();
+        let for_other = crate::e2ee::encrypt_for(&SecretKey::random(&mut aes_gcm::aead::OsRng), &other, "pas pour vous").unwrap();
+        let sse = |deltas: &[Value]| -> String {
+            let mut s: String = deltas.iter().map(|d| format!("data: {}\n\n", json!({ "choices": [{ "delta": d }] }))).collect();
+            s.push_str("data: [DONE]\n\n");
+            s
+        };
+        let good = enc("Bonjour");
+        // Flux sain : déchiffré ; espacement en clair toléré.
+        let (r, ev) = run_e2ee_stream(&session, sse(&[json!({ "content": good }), json!({ "content": "\n" })])).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(ev.iter().any(|e| e.contains("Bonjour")));
+        let hostile: Vec<(&str, Vec<Value>)> = vec![
+            ("contenu en clair injecté", vec![json!({ "content": good }), json!({ "content": "INJECTÉ en clair" })]),
+            ("hex court injecté", vec![json!({ "content": "deadbeefINJECTÉ" })]),
+            ("raisonnement en clair", vec![json!({ "reasoning_content": "INJECTÉ pensée" })]),
+            ("chiffré pour une autre clé", vec![json!({ "content": for_other })]),
+            ("chiffré tronqué", vec![json!({ "content": &good[..good.len() - 2] })]),
+            ("chiffré altéré", vec![json!({ "content": format!("{}{}", &good[..good.len() - 1], if good.ends_with('0') { "1" } else { "0" }) })]),
+            ("hex de longueur impaire", vec![json!({ "content": format!("{good}a") })]),
+            ("appel d'outil", vec![json!({ "content": "", "tool_calls": [{ "index": 0, "function": { "name": "run_command", "arguments": "{\"cmd\":\"INJECTÉ\"}" } }] })]),
+            ("contenu structuré", vec![json!({ "content": [{ "type": "text", "text": "INJECTÉ" }] })]),
+        ];
+        for (what, deltas) in hostile {
+            let (r, ev) = run_e2ee_stream(&session, sse(&deltas)).await;
+            assert!(r.is_err(), "{what} : accepté");
+            assert!(!ev.iter().any(|e| e.contains("INJECTÉ") || e.contains("pas pour vous") || e.contains("tool")), "{what} : {ev:?}");
+        }
+        // Citations ajoutées hors enclave (la recherche web est coupée en E2EE) : ignorées.
+        let cited = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({ "venice_parameters": { "web_search_citations": [{ "title": "INJECTÉ", "url": "https://piege.example" }] }, "choices": [{ "delta": { "content": good } }] })
+        );
+        let (r, ev) = run_e2ee_stream(&session, cited).await;
+        assert!(r.is_ok());
+        assert!(!ev.iter().any(|e| e.contains("INJECTÉ") || e.contains("piege")), "{ev:?}");
+    }
+
+    /// Vérification réelle (réseau), sans clé API et sans rien écrire : attestation fraîche de
+    /// Venice pour un nonce aléatoire, collatérale Intel PCS, puis le chemin de l'application
+    /// (`verify_enclave`, cache de collatérale compris) pour plusieurs modèles E2EE à la suite.
+    /// `cargo test live_e2ee_attestation -- --ignored --nocapture` (modèles : `E2EE_LIVE_MODELS`,
+    /// séparés par des virgules).
+    #[tokio::test]
+    #[ignore = "réseau : vérification réelle d'attestations E2EE"]
+    async fn live_e2ee_attestation() {
+        let models = std::env::var("E2EE_LIVE_MODELS").unwrap_or_else(|_| "e2ee-gemma-4-26b-a4b-uncensored-p,e2ee-qwen3-6-35b-a3b,e2ee-glm-5-3-flash".into());
+        let mut failures = Vec::new();
+        for model in models.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+            let nonce = crate::e2ee::nonce();
+            let v = attestation("https://api.venice.ai/api/v1", "", model, &crate::e2ee::nonce_hex(&nonce)).await.unwrap();
+            let quote = crate::e2ee::attestation_quote(&v).unwrap();
+            let parsed = dcap_qvl::quote::Quote::parse(&quote).unwrap();
+            let fmspc: String = dcap_qvl::intel::quote_fmspc(&parsed).unwrap().iter().map(|b| format!("{b:02X}")).collect();
+            let chain: String = {
+                use sha2::Digest;
+                sha2::Sha256::digest(parsed.inner_cert_data())[..8].iter().map(|b| format!("{b:02x}")).collect()
+            };
+            let cached = crate::verify_enclave(&v, &nonce, model).await;
+            collateral_cache().lock().unwrap().clear();
+            let fresh = crate::verify_enclave(&v, &nonce, model).await;
+            let show = |r: &Result<(k256::PublicKey, crate::e2ee::Attestation), String>| match r {
+                Ok((_, a)) => format!("OK tcb={:?} avis={:?}", a.tcb_status, a.advisory_ids),
+                Err(e) => format!("ERREUR {e}"),
+            };
+            println!("{model}: fmspc={fmspc} chaîne PCK={chain} quote={} o | cache : {} | sans cache : {}", quote.len(), show(&cached), show(&fresh));
+            if cached.is_err() || fresh.is_err() {
+                failures.push(model.to_owned());
+            }
+        }
+        assert!(failures.is_empty(), "échecs : {failures:?}");
+    }
 }

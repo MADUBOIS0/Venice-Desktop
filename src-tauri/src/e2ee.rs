@@ -662,6 +662,225 @@ mod tests {
         assert!(dcap(&v, now).is_ok());
     }
 
+    /// Positions dans un quote TDX v4 : fin des données signées par l'attestation (en-tête,
+    /// rapport de TD, signature, clé d'attestation, rapport et signature du QE, données
+    /// d'authentification du QE), puis chaîne PCK au format PEM.
+    const QE_AUTH_END: usize = 48 + 584 + 4 + 64 + 64 + 6 + 384 + 64 + 2 + 32;
+
+    #[test]
+    fn every_signed_byte_of_the_quote_is_authenticated() {
+        let (v, collateral, now) = fixture();
+        let n = fixture_nonce(&v);
+        let model = v["model"].as_str().unwrap();
+        let quote = attestation_quote(&v).unwrap();
+        // Données d'authentification du QE de 32 octets, puis chaîne PCK (type 5).
+        assert_eq!(u16::from_le_bytes([quote[QE_AUTH_END - 34], quote[QE_AUTH_END - 33]]), 32);
+        assert_eq!(u16::from_le_bytes([quote[QE_AUTH_END], quote[QE_AUTH_END + 1]]), 5);
+        let mut accepted = Vec::new();
+        for i in 0..QE_AUTH_END + 6 {
+            let mut q = quote.clone();
+            q[i] ^= 0x01;
+            let mut f = v.clone();
+            f["intel_quote"] = Value::String(hex(&q));
+            if verify_attestation(&f, &n, model, QuoteCheck::Dcap { collateral: &collateral, now }).is_ok() {
+                accepted.push(i);
+            }
+        }
+        // Seuls les champs de mise en forme, couverts par aucune signature dans DCAP lui-même,
+        // peuvent changer sans refus : taille des données d'authentification (632..636) et
+        // types des données de certification (764..766, et 1252..1254 quand la collatérale
+        // fournit la chaîne PCK). Ils ne changent ni le rapport, ni les clés, ni la chaîne.
+        let framing = |i: &usize| (632..636).contains(i) || (764..766).contains(i) || (QE_AUTH_END..QE_AUTH_END + 2).contains(i);
+        assert!(accepted.iter().all(framing), "octets modifiables sans refus : {accepted:?}");
+        // Sans chaîne PCK dans la collatérale, le type de celle du quote est contrôlé aussi.
+        let mut c = collateral.clone();
+        c.pck_certificate_chain = None;
+        for i in QE_AUTH_END..QE_AUTH_END + 2 {
+            let mut f = v.clone();
+            let mut q = quote.clone();
+            q[i] ^= 0x01;
+            f["intel_quote"] = Value::String(hex(&q));
+            assert!(verify_attestation(&f, &n, model, QuoteCheck::Dcap { collateral: &c, now }).is_err());
+        }
+    }
+
+    #[test]
+    fn tampered_collateral_or_chain_is_rejected() {
+        let (v, collateral, now) = fixture();
+        let n = fixture_nonce(&v);
+        let model = v["model"].as_str().unwrap().to_owned();
+        let check = |c: &Collateral, now: u64| verify_attestation(&v, &n, &model, QuoteCheck::Dcap { collateral: c, now });
+        assert!(check(&collateral, now).is_ok());
+        // Un caractère base64 modifié dans le premier certificat d'une chaîne PEM (corps ou
+        // signature). Le dernier certificat (racine) n'est pas lu : la racine Intel est épinglée.
+        let flip_pem = |pem: &str, at: f64| -> String {
+            let mut b = pem.as_bytes().to_vec();
+            let first = pem.find("-----END CERTIFICATE-----").unwrap();
+            let mut i = 30 + ((first - 30) as f64 * at) as usize;
+            while !b[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+            String::from_utf8(b).unwrap()
+        };
+        let chain = collateral.pck_certificate_chain.clone().unwrap();
+        for at in [0.05, 0.2, 0.5, 0.8, 0.97] {
+            let mut c = collateral.clone();
+            c.pck_certificate_chain = Some(flip_pem(&chain, at));
+            assert!(check(&c, now).is_err(), "chaîne PCK modifiée à {at}");
+            let mut c = collateral.clone();
+            c.tcb_info_issuer_chain = flip_pem(&collateral.tcb_info_issuer_chain, at);
+            assert!(check(&c, now).is_err(), "chaîne TCB Info modifiée à {at}");
+            let mut c = collateral.clone();
+            c.qe_identity_issuer_chain = flip_pem(&collateral.qe_identity_issuer_chain, at);
+            assert!(check(&c, now).is_err(), "chaîne identité QE modifiée à {at}");
+        }
+        // Chaîne PCK absente de la collatérale : celle du quote est utilisée, et suffit.
+        let mut c = collateral.clone();
+        c.pck_certificate_chain = None;
+        assert!(check(&c, now).is_ok());
+        // Chaîne PCK d'une autre autorité (chaîne de la CRL, sans certificat PCK) : refusée.
+        c.pck_certificate_chain = Some(collateral.pck_crl_issuer_chain.clone());
+        assert!(check(&c, now).is_err());
+        // Signatures et contenus signés par Intel : un octet suffit.
+        let mut c = collateral.clone();
+        c.tcb_info_signature[10] ^= 1;
+        assert!(check(&c, now).is_err());
+        let mut c = collateral.clone();
+        c.qe_identity_signature[40] ^= 1;
+        assert!(check(&c, now).is_err());
+        let mut c = collateral.clone();
+        c.qe_identity = c.qe_identity.replacen("\"isvprodid\":2", "\"isvprodid\":3", 1);
+        assert_ne!(c.qe_identity, collateral.qe_identity);
+        assert!(check(&c, now).is_err());
+        for crl in [0, 1] {
+            let mut c = collateral.clone();
+            let bytes = if crl == 0 { &mut c.pck_crl } else { &mut c.root_ca_crl };
+            let i = bytes.len() - 20;
+            bytes[i] ^= 1;
+            assert!(check(&c, now).is_err(), "CRL {crl} modifiée");
+        }
+        // Collatérale pas encore valide (un an avant) ou expirée (un an après).
+        assert!(check(&collateral, now - 365 * 86_400).unwrap_err().contains("DCAP"));
+        assert!(check(&collateral, 0).is_err());
+        assert!(check(&collateral, now + 365 * 86_400).unwrap_err().contains("DCAP"));
+    }
+
+    #[test]
+    fn real_quote_cannot_be_replayed_or_relabelled() {
+        let (v, collateral, now) = fixture();
+        let n = fixture_nonce(&v);
+        let model = v["model"].as_str().unwrap().to_owned();
+        let dcap = |v: &Value, n: &[u8; 32], model: &str| verify_attestation(v, n, model, QuoteCheck::Dcap { collateral: &collateral, now });
+        // Rejeu de l'attestation capturée pour une nouvelle requête (nouveau nonce) : la
+        // réponse JSON peut être réécrite, pas le REPORTDATA signé.
+        let fresh = nonce();
+        let mut replay = v.clone();
+        replay["nonce"] = Value::String(hex(&fresh));
+        assert!(dcap(&replay, &fresh, &model).unwrap_err().contains("REPORTDATA"));
+        assert!(dcap(&v, &fresh, &model).is_err());
+        // Autre modèle demandé que celui de l'attestation.
+        assert!(dcap(&v, &n, "e2ee-autre-modele").unwrap_err().contains("autre modèle"));
+        // Clé de l'attaquant annoncée à la place de celle liée au quote.
+        let attacker = SecretKey::random(&mut OsRng);
+        let mut swapped = v.clone();
+        swapped["signing_public_key"] = Value::String(hex(&uncompressed(&attacker.public_key())));
+        swapped["signing_address"] = Value::String(format!("0x{}", hex(&eth_address(&attacker.public_key()))));
+        assert!(dcap(&swapped, &n, &model).unwrap_err().contains("liée"));
+        // Adresse annoncée qui ne correspond pas à la clé.
+        let mut addr = v.clone();
+        addr["signing_address"] = Value::String(format!("0x{}", hex(&eth_address(&attacker.public_key()))));
+        assert!(dcap(&addr, &n, &model).is_err());
+        // Résultats de Venice négatifs ou absents, même avec un quote authentique.
+        for (k, x) in [("verified", json!(false)), ("verified", Value::Null), ("verified", json!(1))] {
+            let mut f = v.clone();
+            f[k] = x;
+            assert!(dcap(&f, &n, &model).is_err());
+        }
+        let mut f = v.clone();
+        f["server_verification"]["tdx"]["signatureValid"] = json!(false);
+        assert!(dcap(&f, &n, &model).is_err());
+        f["server_verification"]["tdx"].as_object_mut().unwrap().remove("signatureValid");
+        assert!(dcap(&f, &n, &model).is_err());
+        // Quote en base64 (standard et URL-safe) : même résultat que l'hexadécimal.
+        use base64::Engine;
+        let quote = attestation_quote(&v).unwrap();
+        for b64 in [base64::engine::general_purpose::STANDARD.encode(&quote), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&quote)] {
+            let mut f = v.clone();
+            f["intel_quote"] = Value::String(b64);
+            assert!(dcap(&f, &n, &model).is_ok());
+        }
+    }
+
+    #[test]
+    fn malformed_attestations_are_errors() {
+        let (v, collateral, now) = fixture();
+        let n = fixture_nonce(&v);
+        let model = v["model"].as_str().unwrap().to_owned();
+        let quote = attestation_quote(&v).unwrap();
+        let with = |k: &str, x: Value| {
+            let mut f = v.clone();
+            if x.is_null() {
+                f.as_object_mut().unwrap().remove(k);
+            } else {
+                f[k] = x;
+            }
+            verify_attestation(&f, &n, &model, QuoteCheck::Dcap { collateral: &collateral, now })
+        };
+        // Quote absent, d'un autre type, ni hex ni base64, vide, tronqué, surdimensionné.
+        assert!(with("intel_quote", Value::Null).unwrap_err().contains("aucun quote"));
+        assert!(with("intel_quote", json!(42)).is_err());
+        assert!(with("intel_quote", json!("zz!!")).unwrap_err().contains("ni hexadécimal ni base64"));
+        assert!(with("intel_quote", json!("é".repeat(64))).is_err());
+        assert!(with("intel_quote", json!("")).is_err());
+        // Fin des données utiles : 636 + taille déclarée ; le reste est un remplissage de zéros
+        // (dstack complète le quote), non lu et sans effet.
+        let end = 636 + u32::from_le_bytes(quote[632..636].try_into().unwrap()) as usize;
+        assert!(end < quote.len() && quote[end..].iter().all(|&b| b == 0));
+        assert!(with("intel_quote", json!(hex(&quote[..end]))).is_ok());
+        for len in [1, 47, 48, 631, 632, 636, 1000, QE_AUTH_END, quote.len() / 2, end - 1] {
+            assert!(with("intel_quote", json!(hex(&quote[..len]))).is_err(), "quote tronqué à {len}");
+        }
+        assert!(with("intel_quote", json!(hex(&vec![0xab; 64 * 1024]))).is_err());
+        // Octets ajoutés après le quote : ignorés par l'analyseur (ni signés, ni lus) ; le
+        // rapport authentifié est inchangé, donc pas de contournement possible.
+        let mut padded = quote.clone();
+        padded.extend_from_slice(&[0xee; 4096]);
+        let (_, a) = with("intel_quote", json!(hex(&padded))).unwrap();
+        assert_eq!(a.tcb_status.as_deref(), Some("UpToDate"));
+        let mut huge_len = quote.clone();
+        huge_len[QE_AUTH_END + 2..QE_AUTH_END + 6].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(with("intel_quote", json!(hex(&huge_len))).is_err());
+        // Clé de l'enclave absente, non hexadécimale, hors courbe, compressée d'une autre clé.
+        let mut f = v.clone();
+        f.as_object_mut().unwrap().remove("signing_public_key");
+        assert!(verify_attestation(&f, &n, &model, QuoteCheck::Dcap { collateral: &collateral, now }).is_err());
+        assert!(with("signing_public_key", json!("xyz")).is_err());
+        assert!(with("signing_public_key", json!(format!("04{}", "11".repeat(64)))).is_err());
+        assert!(with("signing_public_key", json!(42)).is_err());
+        // Nonce non hexadécimal ou d'un autre type.
+        assert!(with("nonce", json!("pas-un-nonce")).is_err());
+        assert!(with("nonce", json!(7)).is_err());
+        assert!(with("model", json!(["e2ee"])).is_err());
+    }
+
+    #[test]
+    fn tcb_policy_is_enforced_by_the_verifier() {
+        // La plateforme réelle a les indicateurs PCK « SMT », « plateforme dynamique »,
+        // « clés en cache » : la politique stricte par défaut la refuse, la nôtre l'accepte.
+        // Preuve que la politique passée à `verify_with_policy` est bien appliquée.
+        let (v, collateral, now) = fixture();
+        let quote = attestation_quote(&v).unwrap();
+        let verifier = dcap_qvl::verify::QuoteVerifier::new_prod();
+        assert!(verifier.verify_with_policy(&quote, collateral.clone(), now, &dcap_qvl::QuotePolicy::strict(now)).is_err());
+        let ok = verifier.verify_with_policy(&quote, collateral.clone(), now, &tcb_policy(now)).unwrap();
+        assert_eq!(format!("{:?}", ok.tcb.status), "UpToDate");
+        // Un avis Intel refusé par la politique est bien bloquant (aucun avis ici : passe).
+        assert!(ok.tcb.advisory_ids.is_empty());
+        // Aucune grâce : une plateforme `OutOfDate` serait refusée quelle que soit sa date.
+        assert!(!tcb_policy(now).is_status_acceptable(dcap_qvl::TcbStatus::OutOfDate));
+    }
+
     #[test]
     fn tcb_policy_accepts_only_current_platforms() {
         use dcap_qvl::TcbStatus::*;
