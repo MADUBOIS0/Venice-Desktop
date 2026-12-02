@@ -205,8 +205,8 @@ export function renderUsage() {
   el.usageInfo.title =
     `${t("usageTitle")}\n` +
     `${t("inputTokens")} ${n(u.promptTokens)} tokens` +
-    (u.cachedTokens ? `, ${t("cachedRead")} ${n(u.cachedTokens)}` : "") +
-    (u.cacheWriteTokens ? `, ${t("cachedWritten")} ${n(u.cacheWriteTokens)}` : "") +
+    (u.cachedTokens ? `, ${t("readFromCache", { n: n(u.cachedTokens) })}` : "") +
+    (u.cacheWriteTokens ? `, ${t("cachedWritten", { n: n(u.cacheWriteTokens) })}` : "") +
     `\n${t("outputTokens")} ${n(u.completionTokens)} tokens\n` +
     `${t("estimatedCost")} ${fmtCost(u.cost)} ${t("costNote")}`;
 }
