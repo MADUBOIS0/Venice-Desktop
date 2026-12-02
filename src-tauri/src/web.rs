@@ -125,6 +125,11 @@ fn is_private(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfec0 // site local fec0::/10 (obsolète)
                 || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // 100::/64 (rejet)
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 (documentation)
+                // Teredo 2001::/32 : tunnel UDP vers une IPv4 choisie par l'adresse (obfusquée).
+                || (s[0] == 0x2001 && s[1] == 0)
+                || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0) // 2001:2::/48 (bancs de test)
+                // IPv4 traduite (SIIT) ::ffff:0:a.b.c.d : on juge l'IPv4 incluse.
+                || (s[..6] == [0, 0, 0, 0, 0xffff, 0] && is_private(IpAddr::V4(embedded_v4(s[6], s[7]))))
                 || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // NAT64 local 64:ff9b:1::/48
                 // IPv4 mappée (::ffff:a.b.c.d) ou compatible (::a.b.c.d, obsolète) : on juge
                 // l'IPv4 incluse (`::1` et `::` sont déjà refusés plus haut).
@@ -365,6 +370,25 @@ mod tests {
             "ff0e::1",
         ] {
             assert!(is_private(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// Régression : Teredo (2001::/32) et l'IPv4 traduite (::ffff:0:0/96) n'étaient pas
+    /// refusés. Une adresse Teredo désigne une IPv4 (obfusquée) jointe par tunnel UDP.
+    #[test]
+    fn teredo_and_translated_ipv4_are_blocked() {
+        for ip in [
+            "2001:0:4136:e378:8000:63bf:80ff:fffe", // Teredo, client 127.0.0.1 (obfusqué)
+            "2001:0:7f00:1::1",                     // Teredo, serveur 127.0.0.1
+            "2001::1",
+            "2001:2::1",         // bancs de test 2001:2::/48
+            "::ffff:0:7f00:1",   // IPv4 traduite (SIIT) vers 127.0.0.1
+            "::ffff:0:a00:1",    // IPv4 traduite vers 10.0.0.1
+        ] {
+            assert!(is_private(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["2001:4860:4860::8888", "2001:1::1:0:0:1", "2001:3::1", "::ffff:0:808:808"] {
+            assert!(!is_private(ip.parse().unwrap()), "{ip}");
         }
     }
 
