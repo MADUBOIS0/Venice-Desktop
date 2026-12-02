@@ -904,6 +904,12 @@ fn sanitize_restored_settings(bytes: &[u8], local: &Settings) -> Option<Vec<u8>>
     }
     // Outils MCP exécutés sans confirmation : jamais repris d'une sauvegarde.
     s.mcp_always_allow = local.mcp_always_allow.clone();
+    // Mode d'approbation des sessions de code : jamais plus permissif que celui de cet appareil
+    // (« auto » exécute commandes et écritures hors projet sans clic). Valeur inconnue : locale.
+    let rank = |m: &str| ["ask", "acceptEdits", "auto"].iter().position(|x| *x == m);
+    if !matches!((rank(&s.default_permission), rank(&local.default_permission)), (Some(r), Some(l)) if r <= l) {
+        s.default_permission = local.default_permission.clone();
+    }
     // Le chiffrement local dépend du trousseau de cet appareil : jamais affaibli par une restauration.
     s.encrypt_data = local.encrypt_data;
     serde_json::to_vec_pretty(&s).ok()
@@ -1270,6 +1276,30 @@ mod tests {
         let local = Settings { encrypt_data: false, ..Settings::default() };
         let s: Settings = serde_json::from_slice(&sanitize_restored_settings(br#"{"encryptData":true}"#, &local).unwrap()).unwrap();
         assert!(!s.encrypt_data);
+    }
+
+    /// Régression : une sauvegarde piégée pouvait imposer `"defaultPermission":"auto"`, donc des
+    /// sessions de code exécutant les commandes sans approbation.
+    #[test]
+    fn restored_permission_is_never_more_permissive() {
+        let restored = |backup: &str, local: &str| {
+            let local = Settings { default_permission: local.into(), ..Settings::default() };
+            let raw = serde_json::json!({ "defaultPermission": backup }).to_string();
+            serde_json::from_slice::<Settings>(&sanitize_restored_settings(raw.as_bytes(), &local).unwrap()).unwrap().default_permission
+        };
+        assert_eq!(restored("auto", "acceptEdits"), "acceptEdits");
+        assert_eq!(restored("auto", "ask"), "ask");
+        assert_eq!(restored("acceptEdits", "ask"), "ask");
+        assert_eq!(restored("bypass", "acceptEdits"), "acceptEdits");
+        assert_eq!(restored("", "acceptEdits"), "acceptEdits");
+        // Plus prudent ou identique : repris.
+        assert_eq!(restored("ask", "acceptEdits"), "ask");
+        assert_eq!(restored("acceptEdits", "auto"), "acceptEdits");
+        assert_eq!(restored("auto", "auto"), "auto");
+        // Sauvegarde sans le champ : valeur par défaut prudente, au plus la locale.
+        let local = Settings { default_permission: "ask".into(), ..Settings::default() };
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(b"{}", &local).unwrap()).unwrap();
+        assert_eq!(s.default_permission, "ask");
     }
 
     #[test]
