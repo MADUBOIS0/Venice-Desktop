@@ -84,6 +84,12 @@ pub fn enabled(settings: &Settings) -> bool {
     settings.semantic_search && crate::venice::is_venice(&settings.base_url)
 }
 
+/// Recherche sémantique pour une conversation : jamais avec un modèle E2EE, dont la question
+/// partirait en clair vers l'API d'embeddings de Venice, hors de l'enclave.
+pub fn enabled_for(settings: &Settings, e2ee: bool) -> bool {
+    !e2ee && enabled(settings)
+}
+
 /// Similarité de chaque morceau avec la question (même ordre que `chunks`).
 /// Met à jour l'index du projet : vectorise les morceaux nouveaux, oublie ceux disparus.
 pub async fn scores(app: &AppHandle, settings: &Settings, key: &str, project: &Project, chunks: &[Chunk], query: &str) -> Result<Vec<f32>, String> {
@@ -128,5 +134,13 @@ mod tests {
         assert_eq!(back.vectors[&hash(&c)], vec![0.6, 0.8]);
         assert!(Index::decode(b"autre").is_none());
         assert!((dot(&[0.6, 0.8], &[0.6, 0.8]) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn never_for_e2ee_conversations() {
+        let s = Settings { semantic_search: true, base_url: "https://api.venice.ai/api/v1".into(), ..Default::default() };
+        assert!(enabled(&s) && enabled_for(&s, false));
+        // Modèle E2EE : la question ne doit pas partir en clair vers les embeddings.
+        assert!(!enabled_for(&s, true));
     }
 }

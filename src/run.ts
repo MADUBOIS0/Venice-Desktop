@@ -519,7 +519,8 @@ export async function runAgent() {
     const question = [...conv.messages].reverse().find((m) => m.role === "user" && !m.auto)?.content ?? "";
     setActivity(run, t("searchingProjectFiles"));
     try {
-      state.projectCtx.set(conv.id, await api.projectContext(conv.projectId, question));
+      // Modèle E2EE : pas de recherche sémantique (la question partirait en clair).
+      state.projectCtx.set(conv.id, await api.projectContext(conv.projectId, question, !!modelInfo(conv.model)?.e2ee));
     } catch {
       state.projectCtx.delete(conv.id);
     }

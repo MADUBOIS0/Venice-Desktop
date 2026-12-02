@@ -594,7 +594,7 @@ export const api = {
   dictationStop: (transcribe: boolean) => invoke<{ text: string; note: string | null } | null>("dictation_stop", { transcribe }),
 
   searchConversations: (query: string) => invoke<SearchHit[]>("search_conversations", { query }),
-  projectContext: (id: string, query: string) => invoke<ProjectContext>("project_context", { id, query }),
+  projectContext: (id: string, query: string, e2ee: boolean) => invoke<ProjectContext>("project_context", { id, query, e2ee }),
 
   vaultStatus: () => invoke<VaultStatus>("vault_status"),
   vaultExportKey: () => invoke<string>("vault_export_key"),
