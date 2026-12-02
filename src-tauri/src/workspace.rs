@@ -174,16 +174,43 @@ pub fn list_files(root: &Path, path: &str, depth: usize) -> R<String> {
     Ok(out)
 }
 
-pub fn read_file(root: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> R<String> {
-    let p = resolve(root, path)?;
-    let meta = fs::metadata(&p).map_err(|e| format!("{path} : {e}"))?;
+/// Contenu d'un fichier ordinaire, borné à `MAX_READ_BYTES` (None s'il n'existe pas).
+/// Les fichiers spéciaux sont refusés : un tube nommé bloquerait indéfiniment, `/dev/zero`
+/// (accès système) remplirait la mémoire. La lecture elle-même reste bornée si le fichier grossit.
+fn read_bounded(p: &Path, path: &str) -> R<Option<Vec<u8>>> {
+    use std::io::Read;
+    let meta = match fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{path} : {e}")),
+    };
     if meta.is_dir() {
         return Err(format!("{path} est un dossier, utilisez list_files"));
     }
-    if meta.len() > MAX_READ_BYTES {
-        return Err(format!("{path} est trop volumineux ({} Mo)", meta.len() / 1_048_576));
+    if !meta.is_file() {
+        return Err(format!("{path} n'est pas un fichier ordinaire"));
     }
-    let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+    let too_big = |n: u64| format!("{path} est trop volumineux ({} Mo)", n / 1_048_576);
+    if meta.len() > MAX_READ_BYTES {
+        return Err(too_big(meta.len()));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(p).and_then(|f| f.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| format!("{path} : {e}"))?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(too_big(bytes.len() as u64));
+    }
+    Ok(Some(bytes))
+}
+
+/// Texte actuel d'un fichier à modifier (erreur s'il est absent ou n'est pas en UTF-8).
+fn read_text(p: &Path, path: &str) -> R<String> {
+    let bytes = read_bounded(p, path)?.ok_or_else(|| format!("{path} : fichier introuvable"))?;
+    String::from_utf8(bytes).map_err(|_| format!("{path} n'est pas un fichier texte UTF-8"))
+}
+
+pub fn read_file(root: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> R<String> {
+    let p = resolve(root, path)?;
+    let bytes = read_bounded(&p, path)?.ok_or_else(|| format!("{path} : fichier introuvable"))?;
     number_lines(path, &bytes, offset, limit)
 }
 
@@ -290,20 +317,20 @@ pub fn apply_edit(current: &str, old: &str, new: &str, replace_all: bool) -> R<S
 /// Calcule le diff d'une modification sans rien écrire (pour l'approbation).
 pub fn preview_write(root: &Path, path: &str, content: &str) -> R<String> {
     let p = resolve(root, path)?;
-    let old = fs::read_to_string(&p).unwrap_or_default();
+    let old = read_bounded(&p, path)?.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     Ok(unified_diff(path, &old, content))
 }
 
 pub fn preview_edit(root: &Path, path: &str, old: &str, new: &str, replace_all: bool) -> R<String> {
     let p = resolve(root, path)?;
-    let current = fs::read_to_string(&p).map_err(|e| format!("{path} : {e}"))?;
+    let current = read_text(&p, path)?;
     let updated = apply_edit(&current, old, new, replace_all)?;
     Ok(unified_diff(path, &current, &updated))
 }
 
 pub fn write_file(root: &Path, path: &str, content: &str) -> R<(String, String)> {
     let p = resolve(root, path)?;
-    let old = fs::read_to_string(&p).ok();
+    let old = read_bounded(&p, path)?.map(|b| String::from_utf8_lossy(&b).into_owned());
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -318,7 +345,7 @@ pub fn write_file(root: &Path, path: &str, content: &str) -> R<(String, String)>
 
 pub fn edit_file(root: &Path, path: &str, old: &str, new: &str, replace_all: bool) -> R<(String, String)> {
     let p = resolve(root, path)?;
-    let current = fs::read_to_string(&p).map_err(|e| format!("{path} : {e}"))?;
+    let current = read_text(&p, path)?;
     let updated = apply_edit(&current, old, new, replace_all)?;
     fs::write(&p, &updated).map_err(|e| e.to_string())?;
     Ok((format!("Fichier {path} modifié."), unified_diff(path, &current, &updated)))
@@ -539,6 +566,44 @@ mod tests {
         // Les chemins locaux du projet fonctionnent toujours.
         assert!(resolve(&d, "src/main.rs").is_ok());
         assert!(resolve(&d, r"src\main.rs").is_ok());
+    }
+
+    /// Lance `f` dans un fil séparé : échoue (au lieu de bloquer le test) s'il ne rend pas la main.
+    #[cfg(unix)]
+    fn within_5s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{what} : bloqué"))
+    }
+
+    /// Fichiers spéciaux et fichiers énormes : ni blocage (tube nommé) ni lecture sans fin
+    /// (`/dev/zero` via l'accès système), y compris pour le diff calculé avant approbation.
+    #[cfg(unix)]
+    #[test]
+    fn special_and_huge_files_are_not_read() {
+        let d = tmp();
+        let fifo = d.join("tube");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let r = d.clone();
+        let res = within_5s("read_file(tube)", move || {
+            (read_file(&r, "tube", None, None), preview_write(&r, "tube", "x"), write_file(&r, "tube", "x"), preview_edit(&r, "tube", "a", "b", false))
+        });
+        assert!(res.0.is_err() && res.1.is_err() && res.2.is_err() && res.3.is_err(), "{res:?}");
+        // Accès système (racine « / ») : /dev/zero ne doit pas être lu jusqu'à épuisement de la mémoire.
+        let res = within_5s("/dev/zero", || (read_file(Path::new("/"), "/dev/zero", None, None), preview_write(Path::new("/"), "/dev/zero", "x")));
+        assert!(res.0.is_err() && res.1.is_err(), "{res:?}");
+        // Fichier ordinaire au-delà de la limite : refusé avant lecture, aussi pour le diff d'approbation.
+        let gros = fs::File::create(d.join("gros.log")).unwrap();
+        gros.set_len(MAX_READ_BYTES + 1).unwrap();
+        assert!(read_file(&d, "gros.log", None, None).unwrap_err().contains("trop volumineux"));
+        assert!(preview_write(&d, "gros.log", "x").unwrap_err().contains("trop volumineux"));
+        assert!(preview_edit(&d, "gros.log", "a", "b", false).unwrap_err().contains("trop volumineux"));
+        assert!(edit_file(&d, "gros.log", "a", "b", false).unwrap_err().contains("trop volumineux"));
+        // Les cas ordinaires restent inchangés.
+        assert!(preview_write(&d, "neuf.txt", "x").unwrap().contains("+x"));
+        assert!(read_file(&d, "absent.txt", None, None).is_err());
+        assert!(edit_file(&d, "absent.txt", "a", "b", false).is_err());
     }
 
     #[tokio::test]
