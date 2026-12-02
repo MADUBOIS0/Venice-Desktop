@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(guard_git_write(&t, ".GIT/HOOKS/pre-push"), Err(GIT_WRITE_REFUSED.to_string()));
         assert!(guard_git_write(&t, "src/main.rs").is_ok());
         assert!(guard_git_write(&t, ".gitignore").is_ok());
-        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[cfg(unix)]
@@ -509,7 +509,7 @@ mod tests {
         std::os::unix::fs::symlink(d.join(".git").join("hooks"), d.join("crochets")).unwrap();
         let t = Target::Local(d.clone());
         assert_eq!(guard_git_write(&t, "crochets/pre-commit"), Err(GIT_WRITE_REFUSED.to_string()));
-        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
