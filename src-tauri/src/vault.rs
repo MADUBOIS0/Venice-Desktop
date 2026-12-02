@@ -18,6 +18,11 @@ const KEYRING_USER: &str = "data-key";
 
 /// Chiffrement actif pour les écritures (réglage + clé disponible).
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Chiffrement exigé par les réglages : si la clé manque (trousseau verrouillé…), les écritures
+/// de données personnelles échouent au lieu de passer en clair.
+static REQUIRED: AtomicBool = AtomicBool::new(false);
+/// Reprise paresseuse autorisée à créer une clé (aucune donnée déjà chiffrée avec une autre).
+static MAY_CREATE: AtomicBool = AtomicBool::new(false);
 /// Clé en mémoire, pour ne pas solliciter le trousseau à chaque écriture.
 static KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
@@ -95,6 +100,18 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
+/// Exige (ou non) le chiffrement des écritures, indépendamment de la disponibilité de la clé.
+/// `may_create` : une nouvelle clé peut être créée si le trousseau n'en contient pas
+/// (uniquement quand aucune donnée n'est déjà chiffrée).
+pub fn set_required(on: bool, may_create: bool) {
+    MAY_CREATE.store(on && may_create, Ordering::SeqCst);
+    REQUIRED.store(on, Ordering::SeqCst);
+}
+
+fn required() -> bool {
+    REQUIRED.load(Ordering::SeqCst)
+}
+
 /// Dernière erreur d'activation (trousseau indisponible…), affichée dans les réglages.
 pub static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -150,15 +167,33 @@ pub fn decode(data: Vec<u8>) -> R<Vec<u8>> {
     open(&data, &k)
 }
 
-/// Contenu à écrire sur disque (chiffré si actif).
+const KEY_UNAVAILABLE: &str =
+    "Chiffrement exigé mais clé indisponible (trousseau verrouillé ou absent) : rien n'est écrit en clair. Déverrouillez le trousseau ou restaurez votre clé de récupération.";
+
+/// Contenu à écrire sur disque (chiffré si actif). Si le chiffrement est exigé mais n'a pas pu
+/// être activé, la clé est redemandée ; à défaut, erreur : jamais d'écriture en clair.
 pub fn encode(plain: &[u8]) -> R<Vec<u8>> {
-    if !enabled() {
+    let k = if enabled() {
+        key(true)?.ok_or("Clé de chiffrement indisponible")?
+    } else if required() {
+        let k = key(MAY_CREATE.load(Ordering::SeqCst))
+            .map_err(|e| format!("{KEY_UNAVAILABLE} ({e})"))?
+            .ok_or(KEY_UNAVAILABLE)?;
+        // Clé enfin disponible : les écritures suivantes sont chiffrées directement.
+        ENABLED.store(true, Ordering::SeqCst);
+        *LAST_ERROR.lock().unwrap() = None;
+        k
+    } else {
         return Ok(plain.to_vec());
-    }
-    let k = key(true)?.ok_or("Clé de chiffrement indisponible")?;
-    let sealed = seal(plain, &k)?;
+    };
+    seal_checked(plain, &k)
+}
+
+/// Chiffre puis vérifie le résultat avant écriture.
+fn seal_checked(plain: &[u8], k: &[u8; 32]) -> R<Vec<u8>> {
+    let sealed = seal(plain, k)?;
     // Vérification avant écriture : on ne remplace jamais un fichier par un contenu illisible.
-    if open(&sealed, &k)? != plain {
+    if open(&sealed, k)? != plain {
         return Err("Vérification du chiffrement échouée".into());
     }
     Ok(sealed)

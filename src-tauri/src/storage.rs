@@ -539,8 +539,9 @@ pub fn gallery(app: &AppHandle) -> R<Vec<GalleryItem>> {
 pub fn save_conversation(app: &AppHandle, c: &Conversation) -> R<()> {
     check_id(&c.id)?;
     let _lock = lock_storage();
-    write_secret_json(&conv_dir(app)?.join(format!("{}.json", c.id)), c)?;
+    // Index lu d'abord : s'il est illisible (clé absente), rien n'est écrit.
     let mut idx = read_index(app)?;
+    write_secret_json(&conv_dir(app)?.join(format!("{}.json", c.id)), c)?;
     idx.retain(|s| s.id != c.id);
     idx.push(c.into());
     write_secret_json(&index_path(app)?, &idx)
