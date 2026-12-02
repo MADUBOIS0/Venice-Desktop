@@ -136,23 +136,24 @@ pub fn export_key() -> R<String> {
     key(false)?.map(|k| encode_key(&k)).ok_or_else(|| "Aucune clé de chiffrement".into())
 }
 
-/// Vérifie qu'une clé candidate ouvre un fichier chiffré existant (`probe`), sans rien modifier.
-fn check_candidate(k: &[u8; 32], probe: Option<&[u8]>) -> R<()> {
-    match probe {
-        Some(data) => open(data, k)
-            .map(|_| ())
-            .map_err(|_| "Cette clé ne déchiffre pas vos données (clé incorrecte ou d'un autre appareil) : la clé actuelle est conservée".into()),
-        // Aucune donnée chiffrée : rien à vérifier.
-        None => Ok(()),
+/// Vérifie qu'une clé candidate ouvre au moins un des fichiers chiffrés existants (`probes`),
+/// sans rien modifier. Un seul fichier altéré ou chiffré avec une autre clé ne doit pas bloquer
+/// la restauration de la bonne clé ; une clé erronée n'en ouvre aucun (chiffrement authentifié).
+fn check_candidate(k: &[u8; 32], probes: &[Vec<u8>]) -> R<()> {
+    // Aucune donnée chiffrée : rien à vérifier.
+    if probes.is_empty() || probes.iter().any(|data| open(data, k).is_ok()) {
+        Ok(())
+    } else {
+        Err("Cette clé ne déchiffre pas vos données (clé incorrecte ou d'un autre appareil) : la clé actuelle est conservée".into())
     }
 }
 
 /// Restaure une clé sauvegardée (nouvel ordinateur, trousseau réinitialisé…).
-/// `probe` : un fichier chiffré existant ; la clé doit l'ouvrir AVANT de remplacer celle du
-/// trousseau, sinon une clé erronée rendrait toutes les données définitivement illisibles.
-pub fn import_key(b64: &str, probe: Option<&[u8]>) -> R<()> {
+/// `probes` : des fichiers chiffrés existants ; la clé doit en ouvrir un AVANT de remplacer celle
+/// du trousseau, sinon une clé erronée rendrait toutes les données définitivement illisibles.
+pub fn import_key(b64: &str, probes: &[Vec<u8>]) -> R<()> {
     let k = decode_key(b64)?;
-    check_candidate(&k, probe)?;
+    check_candidate(&k, probes)?;
     entry()?.set_password(&encode_key(&k)).map_err(|e| format!("Trousseau du système indisponible : {e}"))?;
     *KEY.lock().unwrap() = Some(k);
     Ok(())
@@ -231,13 +232,30 @@ mod tests {
     fn candidate_key_is_checked_before_import() {
         let good = [3u8; 32];
         let sealed = seal(b"{}", &good).unwrap();
-        assert!(check_candidate(&good, Some(sealed.as_slice())).is_ok());
-        assert!(check_candidate(&good, None).is_ok());
+        assert!(check_candidate(&good, std::slice::from_ref(&sealed)).is_ok());
+        assert!(check_candidate(&good, &[]).is_ok());
         // Clé erronée : refusée avant tout accès au trousseau ou au cache.
-        assert!(check_candidate(&[4u8; 32], Some(sealed.as_slice())).is_err());
-        assert!(import_key(&encode_key(&[4u8; 32]), Some(sealed.as_slice())).is_err());
+        assert!(check_candidate(&[4u8; 32], std::slice::from_ref(&sealed)).is_err());
+        assert!(import_key(&encode_key(&[4u8; 32]), std::slice::from_ref(&sealed)).is_err());
         assert_ne!(*KEY.lock().unwrap(), Some([4u8; 32]));
-        assert!(import_key("pas une clé", None).is_err());
+        assert!(import_key("pas une clé", &[]).is_err());
+    }
+
+    /// Régression : la sonde était le seul plus petit fichier chiffré. S'il était altéré ou
+    /// chiffré avec une autre clé, la bonne clé de récupération était refusée pour toujours.
+    #[test]
+    fn one_bad_probe_does_not_block_the_right_key() {
+        let good = [3u8; 32];
+        let mut corrupt = seal(b"{}", &good).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let truncated = MAGIC.to_vec();
+        let foreign = seal(b"{}", &[8u8; 32]).unwrap();
+        let mine = seal(b"{\"conversation\":1}", &good).unwrap();
+        let probes = [truncated, corrupt, foreign, mine];
+        assert!(check_candidate(&good, &probes).is_ok());
+        // Une clé qui n'ouvre aucune donnée reste refusée.
+        assert!(check_candidate(&[4u8; 32], &probes).is_err());
+        assert!(check_candidate(&[4u8; 32], &probes[..3]).is_err());
     }
 
     /// Les tests qui modifient l'état global (clé en cache, chiffrement actif/exigé) s'exécutent
@@ -309,21 +327,21 @@ mod tests {
         let good = [5u8; 32];
         let sealed = seal(b"{}", &good).unwrap();
         if !keychain_available() {
-            let err = import_key(&encode_key(&good), Some(sealed.as_slice())).unwrap_err();
+            let err = import_key(&encode_key(&good), std::slice::from_ref(&sealed)).unwrap_err();
             assert!(err.contains("Trousseau"), "{err}");
             assert!(KEY.lock().unwrap().is_none());
             reset();
             return;
         }
-        import_key(&encode_key(&good), Some(sealed.as_slice())).unwrap();
+        import_key(&encode_key(&good), std::slice::from_ref(&sealed)).unwrap();
         *KEY.lock().unwrap() = None;
         assert_eq!(key(false).unwrap(), Some(good));
         // Mauvaise clé : refusée, le trousseau garde la bonne.
-        assert!(import_key(&encode_key(&[6u8; 32]), Some(sealed.as_slice())).is_err());
+        assert!(import_key(&encode_key(&[6u8; 32]), std::slice::from_ref(&sealed)).is_err());
         *KEY.lock().unwrap() = None;
         assert_eq!(key(false).unwrap(), Some(good));
         // Aucune donnée chiffrée : n'importe quelle clé bien formée remplace l'ancienne.
-        import_key(&encode_key(&[7u8; 32]), None).unwrap();
+        import_key(&encode_key(&[7u8; 32]), &[]).unwrap();
         *KEY.lock().unwrap() = None;
         assert_eq!(key(false).unwrap(), Some([7u8; 32]));
         entry().unwrap().delete_credential().unwrap();

@@ -309,8 +309,8 @@ fn vault_export_key() -> CmdResult<String> {
 /// une clé erronée est refusée sans toucher à celle du trousseau.
 #[tauri::command]
 fn vault_import_key(app: AppHandle, key: String) -> CmdResult<()> {
-    let probe = storage::sealed_sample(&app)?;
-    vault::import_key(&key, probe.as_deref())?;
+    let probes = storage::sealed_samples(&app)?;
+    vault::import_key(&key, &probes)?;
     storage::list_conversations(&app)?;
     if storage::load_settings(&app)?.encrypt_data {
         enable_encryption(&app)?;

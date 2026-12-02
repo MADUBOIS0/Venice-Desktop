@@ -425,22 +425,38 @@ pub fn has_sealed_files(app: &AppHandle) -> R<bool> {
     Ok(secret_files(app)?.iter().any(|p| is_sealed_file(p.as_path())))
 }
 
-/// Contenu du plus petit fichier chiffré (`None` s'il n'y en a aucun) : sert à vérifier
-/// qu'une clé de récupération ouvre bien les données avant de l'enregistrer.
-pub fn sealed_sample(app: &AppHandle) -> R<Option<Vec<u8>>> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    for p in secret_files(app)? {
-        if !is_sealed_file(&p) {
-            continue;
-        }
-        let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX);
-        if best.as_ref().is_none_or(|(l, _)| len < *l) {
-            best = Some((len, p));
+/// Nombre maximal de fichiers chiffrés essayés pour valider une clé de récupération.
+const KEY_PROBES: usize = 16;
+
+/// Contenu des plus petits fichiers chiffrés (vide s'il n'y en a aucun) : une clé de récupération
+/// doit en ouvrir au moins un avant d'être enregistrée. Plusieurs échantillons, pour qu'un seul
+/// fichier altéré ou chiffré avec une autre clé ne bloque pas la restauration de la bonne.
+pub fn sealed_samples(app: &AppHandle) -> R<Vec<Vec<u8>>> {
+    read_samples(&smallest_sealed(secret_files(app)?, KEY_PROBES))
+}
+
+/// Les `max` plus petits fichiers chiffrés parmi `paths`.
+fn smallest_sealed(paths: Vec<PathBuf>, max: usize) -> Vec<PathBuf> {
+    let mut sealed: Vec<(u64, PathBuf)> =
+        paths.into_iter().filter(|p| is_sealed_file(p)).map(|p| (fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX), p)).collect();
+    sealed.sort_by_key(|(len, _)| *len);
+    sealed.into_iter().take(max).map(|(_, p)| p).collect()
+}
+
+/// Contenu des échantillons lisibles. Des fichiers chiffrés existent mais aucun n'est lisible :
+/// erreur, jamais une liste vide (qui ferait accepter n'importe quelle clé).
+fn read_samples(paths: &[PathBuf]) -> R<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut last_err = None;
+    for p in paths {
+        match fs::read(p) {
+            Ok(b) => out.push(b),
+            Err(e) => last_err = Some(format!("{}: {e}", p.display())),
         }
     }
-    match best {
-        Some((_, p)) => fs::read(&p).map(Some).map_err(|e| format!("{}: {e}", p.display())),
-        None => Ok(None),
+    match last_err {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
     }
 }
 
@@ -1323,6 +1339,34 @@ mod tests {
         write_atomic(&dir.join("lien"), b"y").unwrap();
         assert!(!target.exists());
         assert!(!fs::symlink_metadata(dir.join("lien")).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Régression : la clé de récupération n'était vérifiée que contre le plus petit fichier
+    /// chiffré ; altéré ou d'une autre clé, il bloquait la restauration de la bonne clé.
+    #[test]
+    fn recovery_key_probes_skip_a_bad_smallest_file() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-probe-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let good = [1u8; 32];
+        let mut corrupt = crate::vault::seal(b"{}", &good).unwrap();
+        corrupt.truncate(corrupt.len() - 1);
+        fs::write(dir.join("a.json"), &corrupt).unwrap();
+        fs::write(dir.join("b.json"), crate::vault::seal(b"{\"x\":1}", &[2u8; 32]).unwrap()).unwrap();
+        fs::write(dir.join("c.json"), crate::vault::seal(b"{\"conversation\":\"longue\"}", &good).unwrap()).unwrap();
+        fs::write(dir.join("clair.json"), b"{}").unwrap();
+        let paths: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        // Le fichier en clair n'est jamais une sonde ; les plus petits d'abord, `max` respecté.
+        let all = smallest_sealed(paths.clone(), KEY_PROBES);
+        assert_eq!(all.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["a.json", "b.json", "c.json"]);
+        assert_eq!(smallest_sealed(paths.clone(), 1).len(), 1);
+        let samples = read_samples(&all).unwrap();
+        assert_eq!(samples.len(), 3);
+        // La bonne clé passe (elle ouvre c.json) ; une clé étrangère à tout reste refusée.
+        assert!(crate::vault::import_key(&base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 32]), &samples).is_err());
+        assert!(samples.iter().any(|s| crate::vault::open(s, &good).is_ok()));
+        // Aucune donnée chiffrée : liste vide. Chiffrées mais toutes illisibles : erreur.
+        assert!(read_samples(&[]).unwrap().is_empty());
+        assert!(read_samples(&[dir.join("absent.json")]).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
