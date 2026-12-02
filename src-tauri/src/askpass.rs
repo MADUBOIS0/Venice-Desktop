@@ -46,6 +46,8 @@ struct Session {
     /// Noms du serveur attendu (en minuscules) : le mot de passe connu n'est donné qu'aux
     /// invites qui le mentionnent, jamais à un serveur de rebond (ProxyJump) par exemple.
     expect: Vec<String>,
+    /// Utilisateur attendu dans l'invite (en minuscules), s'il est connu.
+    user: Option<String>,
     /// Le mot de passe connu a déjà été proposé : une nouvelle invite signifie qu'il est refusé.
     tried: bool,
     /// L'utilisateur a annulé : les invites suivantes de cette connexion sont refusées d'office.
@@ -155,6 +157,7 @@ pub fn env_for(h: &SshHost) -> Vec<(String, String)> {
     let Some(server) = SERVER.get() else { return Vec::new() };
     let Ok(exe) = std::env::current_exe() else { return Vec::new() };
     let session = uuid::Uuid::new_v4().simple().to_string();
+    let (expect, user) = crate::ssh::prompt_identity(h);
     {
         let mut sessions = SESSIONS.lock().unwrap();
         sessions.retain(|_, s| s.created.elapsed() < SESSION_TTL);
@@ -164,11 +167,8 @@ pub fn env_for(h: &SshHost) -> Vec<(String, String)> {
                 host_id: h.id.clone(),
                 label: if h.label.is_empty() { h.host.clone() } else { h.label.clone() },
                 secret: h.secret.clone(),
-                expect: [Some(h.host.clone()), crate::ssh::resolved_hostname(h)]
-                    .into_iter()
-                    .flatten()
-                    .map(|n| n.rsplit('@').next().unwrap_or(&n).to_lowercase())
-                    .collect(),
+                expect,
+                user,
                 tried: false,
                 cancelled: false,
                 created: Instant::now(),
@@ -214,7 +214,7 @@ async fn answer(app: &AppHandle, session: &str, prompt: &str) -> Option<String> 
             return None;
         }
         let retry = password && s.tried;
-        let known = if password && !s.tried && names_host(prompt, &s.expect) {
+        let known = if password && !s.tried && names_host(prompt, &s.expect, s.user.as_deref()) {
             s.secret.clone().or_else(|| saved_password(&s.host_id))
         } else {
             None
@@ -253,17 +253,33 @@ pub fn respond(id: &str, answer: Option<Answer>) {
     }
 }
 
-/// L'invite d'OpenSSH nomme le serveur : « user@hôte's password: » ou « (user@hôte) Password: ».
-fn names_host(prompt: &str, expect: &[String]) -> bool {
-    let p = prompt.to_lowercase();
-    expect.iter().any(|h| {
-        let at = format!("@{h}");
-        p.match_indices(&at).any(|(i, _)| {
-            // Le nom doit être complet : « @srv » ne correspond pas à « @srv2 ».
-            let next = p[i + at.len()..].chars().next();
-            !next.is_some_and(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_')
-        })
-    })
+/// Le mot de passe connu n'est donné qu'aux invites qu'OpenSSH compose lui-même pour le
+/// serveur attendu, reconnues en entier et non par simple recherche du nom :
+/// - « user@hôte's password: » (authentification par mot de passe) ;
+/// - « (user@hôte) <texte du serveur> » (keyboard-interactive, OpenSSH ≥ 8.4).
+///
+/// Le texte d'une invite keyboard-interactive est choisi par le serveur : un rebond (ProxyJump)
+/// malveillant peut y écrire « admin@cible's password: », mais le client ssh qui s'y connecte le
+/// préfixe alors de « (user@rebond) », qui ne correspond pas au serveur attendu.
+/// `expect` et `user` sont en minuscules ; `user` n'est vérifié que s'il est connu.
+fn names_host(prompt: &str, expect: &[String], user: Option<&str>) -> bool {
+    let p = prompt.trim().to_lowercase();
+    let who = if let Some(rest) = p.strip_prefix('(') {
+        match rest.split_once(") ") {
+            Some((who, _)) => who,
+            None => return false,
+        }
+    } else if let Some(who) = p.strip_suffix("'s password:") {
+        who
+    } else {
+        return false;
+    };
+    // « user@hôte » d'un seul tenant : rien d'autre ne doit précéder ni suivre.
+    if who.chars().any(|c| c.is_whitespace() || c.is_control() || c == '(' || c == ')') {
+        return false;
+    }
+    let Some((u, host)) = who.rsplit_once('@') else { return false };
+    !u.is_empty() && user.is_none_or(|x| x == u) && expect.iter().any(|h| h == host)
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -329,14 +345,25 @@ mod tests {
     #[test]
     fn saved_password_only_for_the_expected_server() {
         let expect = vec!["srv.example.org".to_string(), "10.0.0.5".to_string()];
-        assert!(names_host("admin@srv.example.org's password: ", &expect));
-        assert!(names_host("(admin@10.0.0.5) Password: ", &expect));
-        assert!(names_host("(admin@SRV.example.org) Password: ", &expect));
-        // Serveur de rebond, nom voisin, invite anonyme : on demande à l'utilisateur.
-        assert!(!names_host("admin@bastion.example.org's password: ", &expect));
-        assert!(!names_host("admin@10.0.0.50's password: ", &expect));
-        assert!(!names_host("admin@srv.example.org.evil.net's password: ", &expect));
-        assert!(!names_host("Password: ", &expect));
+        for user in [None, Some("admin")] {
+            assert!(names_host("admin@srv.example.org's password: ", &expect, user));
+            assert!(names_host("(admin@10.0.0.5) Password: ", &expect, user));
+            assert!(names_host("(admin@SRV.example.org) Password: ", &expect, user));
+            // Serveur de rebond, nom voisin, invite anonyme : on demande à l'utilisateur.
+            assert!(!names_host("admin@bastion.example.org's password: ", &expect, user));
+            assert!(!names_host("admin@10.0.0.50's password: ", &expect, user));
+            assert!(!names_host("admin@srv.example.org.evil.net's password: ", &expect, user));
+            assert!(!names_host("Password: ", &expect, user));
+            // Texte choisi par un rebond malveillant (keyboard-interactive) : préfixé par son nom.
+            assert!(!names_host("(admin@bastion.example.org) admin@srv.example.org's password: ", &expect, user));
+            assert!(!names_host("(admin@bastion.example.org) (admin@srv.example.org) Password: ", &expect, user));
+            assert!(!names_host("Please enter admin@srv.example.org's password: ", &expect, user));
+            assert!(!names_host("admin@srv.example.org's password: (admin@srv.example.org) ", &expect, user));
+            assert!(!names_host("@srv.example.org's password: ", &expect, user));
+        }
+        // Utilisateur connu : un autre compte sur le même serveur n'obtient rien.
+        assert!(!names_host("root@srv.example.org's password: ", &expect, Some("admin")));
+        assert!(!names_host("(root@10.0.0.5) Password: ", &expect, Some("admin")));
     }
 
     #[test]
