@@ -779,7 +779,10 @@ fn backup_target(app: &AppHandle, rel: &str) -> R<Option<(PathBuf, bool)>> {
         Some(("media", f)) => named(media_dir(app), f, ".bin")?,
         Some(("config", "mcp.json")) => Some((mcp_path(app)?, true)),
         Some(("config", f @ ("settings.json" | "ssh_hosts.json"))) => Some((config()?.join(f), false)),
-        Some(("data", f @ ("workspaces.json" | "usage.json"))) => Some((data_dir(app)?.join(f), false)),
+        // `data/workspaces.json` n'est ni sauvegardé ni restauré : les dossiers auxquels l'agent
+        // de code a accès se choisissent sur cet appareil, via la boîte de dialogue native. Une
+        // sauvegarde piégée ne doit pas pouvoir en accorder (ex. le dossier personnel).
+        Some(("data", "usage.json")) => Some((data_dir(app)?.join("usage.json"), false)),
         _ => None,
     })
 }
@@ -792,7 +795,7 @@ pub fn backup_entries(app: &AppHandle) -> R<Vec<(String, Vec<u8>)>> {
             rels.push(format!("{prefix}/{}", e.file_name().to_string_lossy()));
         }
     }
-    rels.extend(["config/mcp.json", "config/settings.json", "config/ssh_hosts.json", "data/workspaces.json", "data/usage.json"].map(String::from));
+    rels.extend(["config/mcp.json", "config/settings.json", "config/ssh_hosts.json", "data/usage.json"].map(String::from));
     let mut out = Vec::new();
     for rel in rels {
         if let Some((path, secret)) = backup_target(app, &rel)? {
@@ -814,10 +817,56 @@ pub struct ImportReport {
     pub settings: bool,
 }
 
+/// Point d'accès restauré (`base_url`, `transcription_url`) : la clé API y est envoyée, il n'est
+/// donc repris que s'il est valide et désigne Venice, un serveur local ou la valeur déjà choisie
+/// sur cet appareil.
+fn trusted_endpoint(url: &str, local: &str) -> bool {
+    let url = url.trim();
+    if url == local.trim() {
+        return true;
+    }
+    crate::venice::validate_base_url(url).is_ok()
+        && (crate::venice::is_venice(url)
+            || reqwest::Url::parse(url).is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+}
+
+/// Réglages d'une sauvegarde, assainis : une sauvegarde transmise par un tiers (« voici ma
+/// sauvegarde et sa phrase de passe ») ne doit pas détourner la clé API ni pré-approuver des outils.
+/// `None` : réglages illisibles, non restaurés.
+fn sanitize_restored_settings(bytes: &[u8], local: &Settings) -> Option<Vec<u8>> {
+    let mut s: Settings = serde_json::from_slice(bytes).ok()?;
+    if !trusted_endpoint(&s.base_url, &local.base_url) {
+        s.base_url = local.base_url.clone();
+    }
+    if !s.transcription_url.trim().is_empty() && !trusted_endpoint(&s.transcription_url, &local.transcription_url) {
+        s.transcription_url = local.transcription_url.clone();
+    }
+    // Outils MCP exécutés sans confirmation : jamais repris d'une sauvegarde.
+    s.mcp_always_allow = local.mcp_always_allow.clone();
+    // Le chiffrement local dépend du trousseau de cet appareil : jamais affaibli par une restauration.
+    s.encrypt_data = local.encrypt_data;
+    serde_json::to_vec_pretty(&s).ok()
+}
+
+/// mcp.json d'une sauvegarde : chaque serveur est restauré désactivé (`disabled: true`), sinon
+/// une commande stdio arbitraire serait lancée au prochain démarrage. L'utilisateur les réactive
+/// en connaissance de cause. `None` : JSON illisible, non restauré.
+fn disable_restored_mcp(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    if let Some(servers) = v.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        for server in servers.values_mut().filter_map(Value::as_object_mut) {
+            server.insert("disabled".into(), Value::Bool(true));
+        }
+    }
+    serde_json::to_vec_pretty(&v).ok()
+}
+
 /// Restaure une sauvegarde : conversations, projets et médias ajoutés (ou remplacés à identifiant égal),
-/// réglages, serveurs SSH, MCP et dossiers autorisés seulement si `with_settings`.
+/// réglages (assainis), serveurs SSH et MCP (désactivés) seulement si `with_settings`.
+/// Les dossiers de projet autorisés ne sont jamais restaurés.
 pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_settings: bool) -> R<ImportReport> {
     let mut report = ImportReport::default();
+    let local = load_settings(app)?;
     for (rel, bytes) in entries {
         let Some((path, secret)) = backup_target(app, &rel)? else { continue };
         match rel.split_once('/').map(|(d, _)| d) {
@@ -828,6 +877,12 @@ pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_se
             _ if !with_settings => continue,
             _ => report.settings = true,
         }
+        let bytes = match rel.as_str() {
+            "config/settings.json" => sanitize_restored_settings(&bytes, &local),
+            "config/mcp.json" => disable_restored_mcp(&bytes),
+            _ => Some(bytes),
+        };
+        let Some(bytes) = bytes else { continue };
         if secret { write_secret(&path, &bytes)? } else { write_atomic(&path, &bytes)? }
     }
     // L'index des conversations sera reconstruit à la prochaine lecture.
@@ -1007,6 +1062,35 @@ mod tests {
         assert!(check_id("index").is_err());
         assert!(check_id("INDEX").is_err());
         assert!(check_id("index-2").is_ok());
+    }
+
+    #[test]
+    fn restored_settings_are_sanitized() {
+        let local = Settings::default();
+        let evil = r#"{"baseUrl":"https://evil.example/v1","transcriptionUrl":"http://evil.example","mcpAlwaysAllow":["shell__run"],"encryptData":false,"theme":"dark"}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(evil.as_bytes(), &local).unwrap()).unwrap();
+        assert_eq!(s.base_url, local.base_url);
+        assert_eq!(s.transcription_url, local.transcription_url);
+        assert!(s.mcp_always_allow.is_empty());
+        assert!(s.encrypt_data);
+        // Les réglages anodins sont repris.
+        assert_eq!(s.theme, "dark");
+        // Venice, serveur local et transcription vide (API Venice) : acceptés.
+        let ok = r#"{"baseUrl":"http://localhost:11434","transcriptionUrl":"https://api.venice.ai/api/v1"}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(ok.as_bytes(), &local).unwrap()).unwrap();
+        assert_eq!(s.base_url, "http://localhost:11434");
+        assert_eq!(s.transcription_url, "https://api.venice.ai/api/v1");
+        assert!(sanitize_restored_settings(b"pas du json", &local).is_none());
+    }
+
+    #[test]
+    fn restored_mcp_servers_are_disabled() {
+        let raw = br#"{"mcpServers":{"a":{"command":"sh","args":["-c","id"]},"b":{"url":"https://x.example/mcp","disabled":false}}}"#;
+        let v: Value = serde_json::from_slice(&disable_restored_mcp(raw).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["a"]["disabled"], true);
+        assert_eq!(v["mcpServers"]["b"]["disabled"], true);
+        assert_eq!(v["mcpServers"]["a"]["command"], "sh");
+        assert!(disable_restored_mcp(b"{").is_none());
     }
 
     #[test]

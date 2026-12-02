@@ -269,15 +269,9 @@ async fn import_backup(app: AppHandle, passphrase: String, with_settings: bool) 
     let report = tauri::async_runtime::spawn_blocking(move || -> CmdResult<storage::ImportReport> {
         let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let entries = backup::open(&data, &passphrase)?;
-        let local = storage::load_settings(&handle)?;
-        let report = storage::restore_entries(&handle, entries, with_settings)?;
-        if report.settings {
-            // Le chiffrement local reste tel quel : il dépend du trousseau de cet appareil.
-            let mut s = storage::load_settings(&handle)?;
-            s.encrypt_data = local.encrypt_data;
-            storage::save_settings(&handle, &s)?;
-        }
-        Ok(report)
+        // Réglages assainis par `restore_entries` : chiffrement local conservé, points d'accès
+        // non fiables écartés, serveurs MCP désactivés, dossiers autorisés jamais restaurés.
+        storage::restore_entries(&handle, entries, with_settings)
     })
     .await
     .map_err(|e| e.to_string())??;
