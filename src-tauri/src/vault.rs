@@ -139,12 +139,23 @@ pub fn export_key() -> R<String> {
 /// Vérifie qu'une clé candidate ouvre au moins un des fichiers chiffrés existants (`probes`),
 /// sans rien modifier. Un seul fichier altéré ou chiffré avec une autre clé ne doit pas bloquer
 /// la restauration de la bonne clé ; une clé erronée n'en ouvre aucun (chiffrement authentifié).
-fn check_candidate(k: &[u8; 32], probes: &[Vec<u8>]) -> R<()> {
+/// Données mélangées (fichiers de deux clés) : la clé actuelle (`current`, lue seulement si
+/// besoin) n'est pas remplacée par une clé qui ouvre moins de fichiers qu'elle.
+fn check_candidate(k: &[u8; 32], probes: &[Vec<u8>], current: impl FnOnce() -> Option<[u8; 32]>) -> R<()> {
     // Aucune donnée chiffrée : rien à vérifier.
-    if probes.is_empty() || probes.iter().any(|data| open(data, k).is_ok()) {
-        Ok(())
-    } else {
-        Err("Cette clé ne déchiffre pas vos données (clé incorrecte ou d'un autre appareil) : la clé actuelle est conservée".into())
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let opened = |k: &[u8; 32]| probes.iter().filter(|data| open(data, k).is_ok()).count();
+    let n = opened(k);
+    if n == 0 {
+        return Err("Cette clé ne déchiffre pas vos données (clé incorrecte ou d'un autre appareil) : la clé actuelle est conservée".into());
+    }
+    match current() {
+        Some(c) if c != *k && opened(&c) > n => {
+            Err("La clé actuelle déchiffre davantage de vos données que celle-ci : elle est conservée".into())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -153,7 +164,7 @@ fn check_candidate(k: &[u8; 32], probes: &[Vec<u8>]) -> R<()> {
 /// du trousseau, sinon une clé erronée rendrait toutes les données définitivement illisibles.
 pub fn import_key(b64: &str, probes: &[Vec<u8>]) -> R<()> {
     let k = decode_key(b64)?;
-    check_candidate(&k, probes)?;
+    check_candidate(&k, probes, || key(false).ok().flatten())?;
     entry()?.set_password(&encode_key(&k)).map_err(|e| format!("Trousseau du système indisponible : {e}"))?;
     *KEY.lock().unwrap() = Some(k);
     Ok(())
@@ -232,10 +243,10 @@ mod tests {
     fn candidate_key_is_checked_before_import() {
         let good = [3u8; 32];
         let sealed = seal(b"{}", &good).unwrap();
-        assert!(check_candidate(&good, std::slice::from_ref(&sealed)).is_ok());
-        assert!(check_candidate(&good, &[]).is_ok());
+        assert!(check_candidate(&good, std::slice::from_ref(&sealed), || None).is_ok());
+        assert!(check_candidate(&good, &[], || None).is_ok());
         // Clé erronée : refusée avant tout accès au trousseau ou au cache.
-        assert!(check_candidate(&[4u8; 32], std::slice::from_ref(&sealed)).is_err());
+        assert!(check_candidate(&[4u8; 32], std::slice::from_ref(&sealed), || unreachable!()).is_err());
         assert!(import_key(&encode_key(&[4u8; 32]), std::slice::from_ref(&sealed)).is_err());
         assert_ne!(*KEY.lock().unwrap(), Some([4u8; 32]));
         assert!(import_key("pas une clé", &[]).is_err());
@@ -252,10 +263,23 @@ mod tests {
         let foreign = seal(b"{}", &[8u8; 32]).unwrap();
         let mine = seal(b"{\"conversation\":1}", &good).unwrap();
         let probes = [truncated, corrupt, foreign, mine];
-        assert!(check_candidate(&good, &probes).is_ok());
+        assert!(check_candidate(&good, &probes, || None).is_ok());
+        assert!(check_candidate(&good, &probes, || Some(good)).is_ok());
         // Une clé qui n'ouvre aucune donnée reste refusée.
-        assert!(check_candidate(&[4u8; 32], &probes).is_err());
-        assert!(check_candidate(&[4u8; 32], &probes[..3]).is_err());
+        assert!(check_candidate(&[4u8; 32], &probes, || None).is_err());
+        assert!(check_candidate(&[4u8; 32], &probes[..3], || None).is_err());
+    }
+
+    /// Données mélangées : une clé qui n'ouvre qu'un fichier étranger ne remplace pas la clé
+    /// actuelle qui ouvre la majorité des données (sinon celles-ci deviendraient illisibles).
+    #[test]
+    fn mixed_data_keeps_the_better_current_key() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let probes = [seal(b"1", &b).unwrap(), seal(b"22", &a).unwrap(), seal(b"333", &a).unwrap()];
+        assert!(check_candidate(&b, &probes, || Some(a)).is_err());
+        // Clé actuelle absente (trousseau perdu) ou moins bonne : la candidate est acceptée.
+        assert!(check_candidate(&b, &probes, || None).is_ok());
+        assert!(check_candidate(&a, &probes, || Some(b)).is_ok());
     }
 
     /// Les tests qui modifient l'état global (clé en cache, chiffrement actif/exigé) s'exécutent
