@@ -172,15 +172,22 @@ fn expand_home(p: &str) -> PathBuf {
 /// Dossier court pour les sockets ControlMaster (limite de ~104 caractères sous macOS).
 #[cfg(unix)]
 fn control_dir() -> Option<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let uid = unsafe { libc::getuid() };
-    let dir = PathBuf::from(format!("/tmp/md-ssh-{uid}"));
-    if !dir.exists() {
+    private_dir(PathBuf::from(format!("/tmp/md-ssh-{uid}")), uid)
+}
+
+/// `dir` (créé au besoin), s'il s'agit d'un vrai dossier à nous, fermé aux autres.
+#[cfg(unix)]
+fn private_dir(dir: PathBuf, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if std::fs::symlink_metadata(&dir).is_err() {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
     }
-    // On refuse un dossier qui ne nous appartient pas ou ouvert à d'autres.
-    let meta = std::fs::metadata(&dir).ok()?;
-    (meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(dir)
+    // On refuse un dossier qui ne nous appartient pas ou ouvert à d'autres, et un lien
+    // symbolique : posé dans /tmp par un autre compte vers l'un de nos dossiers, il passerait le
+    // contrôle puis serait redirigé vers un dossier à lui (sockets ControlMaster détournées).
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    (meta.file_type().is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(dir)
 }
 
 fn common_args(h: &SshHost) -> Vec<String> {
@@ -655,6 +662,26 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&out.stdout), "x\\'; touch PWN #|it's|2 !! ok\n");
             assert!(out.status.success());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_dir_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("md-ctl-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let real = base.join("reel");
+        assert_eq!(private_dir(real.clone(), uid), Some(real.clone()));
+        // Lien vers un dossier à nous, fermé aux autres : refusé quand même.
+        let link = base.join("lien");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(private_dir(link, uid), None);
+        let open = base.join("ouvert");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(private_dir(open, uid), None);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
