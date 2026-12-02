@@ -55,7 +55,8 @@ fn unhex(s: &str) -> R<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return Err("hexadécimal de longueur impaire".into());
     }
-    s.as_bytes().chunks_exact(2).map(|p| -> R<u8> { Ok((nibble(p[0])? << 4) | nibble(p[1])?) }).collect()
+    let (pairs, _) = s.as_bytes().as_chunks::<2>();
+    pairs.iter().map(|&[hi, lo]| -> R<u8> { Ok((nibble(hi)? << 4) | nibble(lo)?) }).collect()
 }
 
 fn public_key(hex_key: &str) -> R<PublicKey> {
