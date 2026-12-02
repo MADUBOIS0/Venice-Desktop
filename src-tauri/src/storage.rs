@@ -377,16 +377,35 @@ fn secret_files(app: &AppHandle) -> R<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Le fichier commence-t-il par l'en-tête des données chiffrées ?
+fn is_sealed_file(p: &Path) -> bool {
+    let mut head = [0u8; 8];
+    let n = fs::File::open(p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    crate::vault::is_sealed(&head[..n])
+}
+
 /// Existe-t-il des fichiers déjà chiffrés ?
 pub fn has_sealed_files(app: &AppHandle) -> R<bool> {
+    Ok(secret_files(app)?.iter().any(|p| is_sealed_file(p.as_path())))
+}
+
+/// Contenu du plus petit fichier chiffré (`None` s'il n'y en a aucun) : sert à vérifier
+/// qu'une clé de récupération ouvre bien les données avant de l'enregistrer.
+pub fn sealed_sample(app: &AppHandle) -> R<Option<Vec<u8>>> {
+    let mut best: Option<(u64, PathBuf)> = None;
     for p in secret_files(app)? {
-        let mut head = [0u8; 8];
-        let n = fs::File::open(&p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-        if crate::vault::is_sealed(&head[..n]) {
-            return Ok(true);
+        if !is_sealed_file(&p) {
+            continue;
+        }
+        let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX);
+        if best.as_ref().is_none_or(|(l, _)| len < *l) {
+            best = Some((len, p));
         }
     }
-    Ok(false)
+    match best {
+        Some((_, p)) => fs::read(&p).map(Some).map_err(|e| format!("{}: {e}", p.display())),
+        None => Ok(None),
+    }
 }
 
 /// (Dé)chiffre les fichiers existants selon l'état du chiffrement. Renvoie le nombre de fichiers convertis.

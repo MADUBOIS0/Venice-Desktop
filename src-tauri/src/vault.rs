@@ -119,9 +119,23 @@ pub fn export_key() -> R<String> {
     key(false)?.map(|k| encode_key(&k)).ok_or_else(|| "Aucune clé de chiffrement".into())
 }
 
+/// Vérifie qu'une clé candidate ouvre un fichier chiffré existant (`probe`), sans rien modifier.
+fn check_candidate(k: &[u8; 32], probe: Option<&[u8]>) -> R<()> {
+    match probe {
+        Some(data) => open(data, k)
+            .map(|_| ())
+            .map_err(|_| "Cette clé ne déchiffre pas vos données (clé incorrecte ou d'un autre appareil) : la clé actuelle est conservée".into()),
+        // Aucune donnée chiffrée : rien à vérifier.
+        None => Ok(()),
+    }
+}
+
 /// Restaure une clé sauvegardée (nouvel ordinateur, trousseau réinitialisé…).
-pub fn import_key(b64: &str) -> R<()> {
+/// `probe` : un fichier chiffré existant ; la clé doit l'ouvrir AVANT de remplacer celle du
+/// trousseau, sinon une clé erronée rendrait toutes les données définitivement illisibles.
+pub fn import_key(b64: &str, probe: Option<&[u8]>) -> R<()> {
     let k = decode_key(b64)?;
+    check_candidate(&k, probe)?;
     entry()?.set_password(&encode_key(&k)).map_err(|e| format!("Trousseau du système indisponible : {e}"))?;
     *KEY.lock().unwrap() = Some(k);
     Ok(())
@@ -176,5 +190,18 @@ mod tests {
         let k = [42u8; 32];
         assert_eq!(decode_key(&encode_key(&k)).unwrap(), k);
         assert!(decode_key("abc").is_err());
+    }
+
+    #[test]
+    fn candidate_key_is_checked_before_import() {
+        let good = [3u8; 32];
+        let sealed = seal(b"{}", &good).unwrap();
+        assert!(check_candidate(&good, Some(sealed.as_slice())).is_ok());
+        assert!(check_candidate(&good, None).is_ok());
+        // Clé erronée : refusée avant tout accès au trousseau ou au cache.
+        assert!(check_candidate(&[4u8; 32], Some(sealed.as_slice())).is_err());
+        assert!(import_key(&encode_key(&[4u8; 32]), Some(sealed.as_slice())).is_err());
+        assert_ne!(*KEY.lock().unwrap(), Some([4u8; 32]));
+        assert!(import_key("pas une clé", None).is_err());
     }
 }

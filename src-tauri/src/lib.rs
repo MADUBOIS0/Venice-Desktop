@@ -302,10 +302,12 @@ fn vault_export_key() -> CmdResult<String> {
     vault::export_key()
 }
 
-/// Restaure une clé de récupération puis vérifie qu'elle ouvre bien les données existantes.
+/// Restaure une clé de récupération. Elle doit d'abord ouvrir un fichier chiffré existant :
+/// une clé erronée est refusée sans toucher à celle du trousseau.
 #[tauri::command]
 fn vault_import_key(app: AppHandle, key: String) -> CmdResult<()> {
-    vault::import_key(&key)?;
+    let probe = storage::sealed_sample(&app)?;
+    vault::import_key(&key, probe.as_deref())?;
     storage::list_conversations(&app)?;
     if storage::load_settings(&app)?.encrypt_data {
         enable_encryption(&app)?;
