@@ -524,4 +524,107 @@ mod tests {
             assert!(check_enabled(&on, name).is_ok(), "{name} devrait être accepté");
         }
     }
+
+    /// Variantes supplémentaires de `.git` (Windows : points/espaces finaux, flux NTFS, nom court).
+    #[test]
+    fn more_git_component_variants() {
+        for p in [
+            ".git.. ./config",
+            ".git. . /hooks/x",
+            ".GiT::$DATA",
+            ".git:flux",
+            ".git::$INDEX_ALLOCATION\\hooks\\pre-commit",
+            "git~1/hooks/pre-commit",
+            r"GIT~1\config",
+            "a/b/../../.git/config",
+            "./src/../.git",
+            "\t.git/config\n",
+            "lib/.git",
+        ] {
+            assert!(has_git_component(p), "{p:?} devrait être refusé");
+        }
+        for p in [".gitmodules", ".git-blame-ignore-revs", "git~1x/a", "my.git/x", ".github/x", ".gitlab-ci.yml"] {
+            assert!(!has_git_component(p), "{p:?} devrait être accepté");
+        }
+    }
+
+    /// Liens vers `.git` (dossier, fichier, lien cassé vers un hook à créer) et accès système.
+    #[cfg(unix)]
+    #[test]
+    fn links_into_git_are_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tmp();
+        std::fs::write(d.join(".git").join("config"), "[core]\n").unwrap();
+        symlink(d.join(".git"), d.join("depot")).unwrap();
+        symlink(d.join(".git").join("config"), d.join("reglages.ini")).unwrap();
+        symlink(d.join(".git").join("hooks").join("pre-commit"), d.join("crochet.sh")).unwrap();
+        let t = Target::Local(d.clone());
+        for p in ["depot/config", "depot/hooks/post-checkout", "reglages.ini", "src/../depot/hooks/x"] {
+            assert_eq!(guard_git_write(&t, p), Err(GIT_WRITE_REFUSED.to_string()), "{p}");
+        }
+        // Lien cassé : le contrôle lexical laisse passer, mais l'écriture refuse le lien.
+        assert!(guard_git_write(&t, "crochet.sh").is_ok());
+        assert!(crate::workspace::write_file(&d, "crochet.sh", "#!/bin/sh\n").is_err());
+        assert!(!d.join(".git").join("hooks").join("pre-commit").exists());
+        // Accès système (racine « / ») : le `.git` d'un dépôt quelconque reste protégé.
+        let sys = Target::Local(PathBuf::from("/"));
+        let abs = d.join(".git").join("config");
+        assert_eq!(guard_git_write(&sys, abs.to_str().unwrap()), Err(GIT_WRITE_REFUSED.to_string()));
+        assert_eq!(guard_git_write(&sys, d.join("reglages.ini").to_str().unwrap()), Err(GIT_WRITE_REFUSED.to_string()));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn check_enabled_edge_cases() {
+        // Dossier de projet seul : pas de web, pas de MCP, pas de recherche de projet.
+        let ws = ToolContext { workspace: Some("/srv/app".into()), ..Default::default() };
+        for name in WORKSPACE_TOOLS {
+            assert!(check_enabled(&ws, name).is_ok(), "{name}");
+        }
+        for name in ["web_search", "fetch_url", "search_project_files", "mcp_x_y"] {
+            assert!(check_enabled(&ws, name).is_err(), "{name}");
+        }
+        // Projet seul (mode Chat) : aucun outil de fichiers.
+        let proj = ToolContext { project: Some("p".into()), ..Default::default() };
+        assert!(check_enabled(&proj, "search_project_files").is_ok());
+        assert!(check_enabled(&proj, "read_file").is_err());
+        // L'accès système n'active rien à lui seul.
+        let sys = ToolContext { system: true, ..Default::default() };
+        assert!(check_enabled(&sys, "read_file").is_err());
+        assert!(check_enabled(&sys, "write_file").is_err());
+    }
+
+    /// Le risque deviné par l'interface (`guessRisk`, src/thread.ts) avant le chargement des
+    /// définitions doit être celui du registre : un outil de lecture deviné « exec » demanderait
+    /// une approbation inutile, un outil d'écriture deviné « read » s'exécuterait sans approbation.
+    #[test]
+    fn frontend_guess_risk_matches_registry() {
+        let src = include_str!("../../src/thread.ts");
+        let start = src.find("export function guessRisk").expect("guessRisk introuvable");
+        let body = &src[start..start + src[start..].find("\n}").unwrap()];
+        let mut guessed = std::collections::HashMap::new();
+        for line in body.lines().filter(|l| l.contains("return \"")) {
+            let risk = line.rsplit("return \"").next().unwrap().split('"').next().unwrap();
+            if line.contains("startsWith(") {
+                continue;
+            }
+            // Noms entre guillemets avant le `return` : `name === "x"` ou liste `[...].includes(name)`.
+            let head = line.split(" return ").next().unwrap();
+            for name in head.split('"').skip(1).step_by(2) {
+                guessed.insert(name.to_string(), risk.to_string());
+            }
+        }
+        let ctx = ToolContext { workspace: Some("/srv/app".into()), web: true, mcp: true, project: Some("p".into()), system: false };
+        let defs = definitions(&ctx, &McpManager::default(), &crate::shell::detect("auto"), false);
+        let mut seen = Vec::new();
+        for d in &defs {
+            let name = d.definition["function"]["name"].as_str().unwrap();
+            seen.push(name.to_string());
+            assert_eq!(guessed.get(name).map(String::as_str), Some(d.risk), "{name} : guessRisk diffère du registre");
+        }
+        for name in guessed.keys() {
+            assert!(seen.contains(name), "guessRisk connaît {name}, absent du registre");
+        }
+        assert!(body.contains("name.startsWith(\"mcp_\")) return \"mcp\""));
+    }
 }

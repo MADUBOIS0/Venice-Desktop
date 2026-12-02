@@ -568,6 +568,113 @@ mod tests {
         assert!(resolve(&d, r"src\main.rs").is_ok());
     }
 
+    /// Variantes de remontée `..` et chemins absolus : tout ce qui sort de la racine est refusé.
+    #[test]
+    fn traversal_variants_are_refused() {
+        let d = tmp();
+        let root = d.canonicalize().unwrap();
+        for p in ["..", "../", "./../x", "a/../../x", "src/./../../x", "src/../src/../../x", "a/b/../../../x", "src/main.rs/../../../x"] {
+            assert!(resolve(&d, p).is_err(), "{p}");
+            assert!(write_file(&d, p, "x").is_err(), "{p}");
+        }
+        #[cfg(unix)]
+        for p in ["/etc/passwd", "//etc/passwd", "/../etc/passwd", "/tmp", "/"] {
+            assert!(resolve(&d, p).is_err(), "{p}");
+        }
+        #[cfg(windows)]
+        for p in [r"src\..\..\x", r"src/..\..\x", r"C:\Windows\win.ini", r"\Windows\win.ini", r"\\?\C:\Windows\win.ini", r"C:..\x"] {
+            assert!(resolve(&d, p).is_err(), "{p}");
+        }
+        // Remontées qui restent dans la racine, et chemin absolu interne : acceptés.
+        assert_eq!(resolve(&d, "a/../src/main.rs").unwrap(), root.join("src").join("main.rs"));
+        assert_eq!(resolve(&d, root.join("src").join("main.rs").to_str().unwrap()).unwrap(), root.join("src").join("main.rs"));
+        assert_eq!(resolve(&d, "  src/main.rs  ").unwrap(), root.join("src").join("main.rs"));
+        // Unix : `\` n'est pas un séparateur, c'est un nom de fichier (interne) comme un autre.
+        #[cfg(unix)]
+        assert!(resolve(&d, r"src\..\..\x").unwrap().starts_with(&root));
+    }
+
+    /// Liens symboliques qui sortent de la racine : dossier, fichier, élément intermédiaire,
+    /// chaîne de liens, lien relatif, lien créé après un premier contrôle.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escapes_are_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tmp();
+        let dehors = std::env::temp_dir().join(format!("md-ws-dehors-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dehors).unwrap();
+        fs::write(dehors.join("secret.txt"), "SECRET\n").unwrap();
+        symlink(&dehors, d.join("lien_dossier")).unwrap();
+        symlink(dehors.join("secret.txt"), d.join("lien_fichier")).unwrap();
+        symlink("..", d.join("lien_parent")).unwrap();
+        symlink("c2", d.join("c1")).unwrap();
+        symlink(&dehors, d.join("c2")).unwrap();
+        let nom = dehors.file_name().unwrap().to_str().unwrap();
+        symlink(format!("../../{nom}"), d.join("src").join("lien_relatif")).unwrap();
+        for p in ["lien_dossier/secret.txt", "lien_dossier", "lien_fichier", "lien_parent/x", "c1/secret.txt", "src/lien_relatif/secret.txt"] {
+            assert!(resolve(&d, p).is_err(), "{p}");
+            assert!(read_file(&d, p, None, None).is_err(), "{p}");
+        }
+        // Écriture à travers un lien : ni le fichier extérieur, ni un nouveau sous-dossier dehors.
+        assert!(write_file(&d, "lien_fichier", "pwned").is_err());
+        assert!(edit_file(&d, "lien_fichier", "SECRET", "pwned", false).is_err());
+        assert!(write_file(&d, "lien_dossier/nouveau/x.txt", "pwned").is_err());
+        assert!(write_file(&d, "c1/y.txt", "pwned").is_err());
+        assert_eq!(fs::read_to_string(dehors.join("secret.txt")).unwrap(), "SECRET\n");
+        assert!(!dehors.join("nouveau").exists() && !dehors.join("y.txt").exists());
+        // Les outils de parcours ne suivent pas les liens vers l'extérieur.
+        assert!(!list_files(&d, ".", 6).unwrap().contains("secret.txt"));
+        assert_eq!(search(&d, "SECRET", ".", None).unwrap(), "Aucune correspondance");
+        // Lien créé après un premier contrôle : write_file résout de nouveau le chemin.
+        assert!(resolve(&d, "tard/x.txt").is_ok());
+        symlink(&dehors, d.join("tard")).unwrap();
+        assert!(write_file(&d, "tard/x.txt", "pwned").is_err());
+        assert!(!dehors.join("x.txt").exists());
+        let _ = fs::remove_dir_all(&dehors);
+    }
+
+    /// Hors Windows, les formes UNC / périphérique / flux NTFS ne sont que des noms de fichiers :
+    /// soit ils restent dans la racine, soit (`//hôte/…`, absolu) ils sont refusés.
+    #[cfg(unix)]
+    #[test]
+    fn windows_forms_are_inert_on_unix() {
+        let d = tmp();
+        let root = d.canonicalize().unwrap();
+        for p in [r"\\attacker\share\x", r"\\?\UNC\attacker\share\x", r"\\.\pipe\x", r"\\?\C:\Windows\win.ini", "C:/Windows/win.ini", "notes.txt:flux", ".git::$INDEX_ALLOCATION"] {
+            assert!(!foreign_prefix(&root, Path::new(p)), "{p}");
+            assert!(resolve(&d, p).unwrap().starts_with(&root), "{p}");
+        }
+        assert!(resolve(&d, "//attacker/share/x").is_err());
+    }
+
+    /// Plafonds de sortie : lignes et nombre de lignes de read_file, entrées de list_files,
+    /// résultats de search (et fichiers > 5 Mo ignorés par la recherche).
+    #[test]
+    fn outputs_are_capped() {
+        let d = tmp();
+        let ligne = "x".repeat(MAX_LINE_CHARS + 10);
+        fs::write(d.join("long.txt"), format!("{ligne}\n").repeat(DEFAULT_READ_LINES + 500)).unwrap();
+        let out = read_file(&d, "long.txt", None, Some(1_000_000)).unwrap();
+        assert_eq!(out.lines().filter(|l| l.contains('\t')).count(), DEFAULT_READ_LINES);
+        assert!(out.lines().all(|l| l.chars().count() <= MAX_LINE_CHARS + 8), "ligne non tronquée");
+        assert!(out.contains(&format!("[lignes 1-{DEFAULT_READ_LINES} sur {}]", DEFAULT_READ_LINES + 500)));
+        fs::create_dir_all(d.join("beaucoup")).unwrap();
+        for i in 0..MAX_LIST_ENTRIES + 100 {
+            fs::write(d.join("beaucoup").join(format!("f{i}.txt")), "aiguille\n").unwrap();
+        }
+        let list = list_files(&d, "beaucoup", 1).unwrap();
+        assert_eq!(list.lines().count(), MAX_LIST_ENTRIES + 1);
+        assert!(list.contains("[… 100 entrées supplémentaires non affichées]"));
+        let found = search(&d, "aiguille", ".", None).unwrap();
+        assert_eq!(found.lines().count(), MAX_SEARCH_MATCHES + 1);
+        assert!(found.contains("limite de 200 résultats"));
+        let gros = d.join("gros").join("data.txt");
+        fs::create_dir_all(gros.parent().unwrap()).unwrap();
+        fs::write(&gros, "foin_unique\n").unwrap();
+        fs::OpenOptions::new().write(true).open(&gros).unwrap().set_len(MAX_READ_BYTES + 1).unwrap();
+        assert_eq!(search(&d, "foin_unique", "gros", None).unwrap(), "Aucune correspondance");
+    }
+
     /// Lance `f` dans un fil séparé : échoue (au lieu de bloquer le test) s'il ne rend pas la main.
     #[cfg(unix)]
     fn within_5s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
