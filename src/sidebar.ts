@@ -51,7 +51,9 @@ export function renderSidebar() {
     const sub = snippet
       ? `<span class="conv-sub conv-snippet">${highlight(snippet, q)}</span>`
       : subParts.length ? `<span class="conv-sub">${escapeHtml(subParts.join(" · "))}</span>` : "";
-    html += `<div class="conv${active}" data-id="${c.id}">
+    // Identifiant lu dans l'index, reconstruit depuis le contenu des fichiers (sauvegarde
+    // importée comprise) : toujours échappé.
+    html += `<div class="conv${active}" data-id="${escapeHtml(c.id)}">
       <span class="conv-text"><span class="conv-title">${escapeHtml(c.title)}</span>${sub}</span>
       <span class="conv-actions">
         <button class="icon-btn sm" data-act="rename" title="${t("rename")}">${icons.edit}</button>
