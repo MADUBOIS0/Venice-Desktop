@@ -1739,12 +1739,12 @@ mod tests {
         std::fs::write(dir.join("intel-collateral.json"), serde_json::to_string_pretty(&c).unwrap()).unwrap();
     }
 
-    /// Faux serveur HTTP local (127.0.0.2) : répond `status`/`body` à chaque requête et
+    /// Faux serveur HTTP local (127.0.0.1) : répond `status`/`body` à chaque requête et
     /// renvoie l'URL de base ainsi que les requêtes reçues (ligne de requête et en-têtes).
     async fn fake_server(status: &'static str, body: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
-        let base = format!("http://127.0.0.2:{}/api/v1", listener.local_addr().unwrap().port());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}/api/v1", listener.local_addr().unwrap().port());
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         tokio::spawn(async move {
@@ -1769,9 +1769,9 @@ mod tests {
     /// Point d'attestation en erreur ou hostile : toujours une erreur, jamais une session.
     #[tokio::test]
     async fn attestation_endpoint_errors_fail_closed() {
-        // Build de test : le faux serveur (127.0.0.2) est traité comme l'API Venice ; la
+        // Build de test : le faux serveur (127.0.0.1) est traité comme l'API Venice ; la
         // dérogation DCAP de l'enclave simulée n'est PAS active.
-        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.2");
+        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.1");
         #[cfg(debug_assertions)]
         assert!(!crate::e2ee::insecure_dcap_bypass());
         let nonce = crate::e2ee::nonce();
@@ -1907,7 +1907,7 @@ mod tests {
     /// Content-Length) refusées au lieu d'être accumulées en mémoire.
     #[tokio::test]
     async fn oversized_responses_are_rejected() {
-        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.2");
+        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.1");
         let session = crate::e2ee::Session::new(
             k256::SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
             crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
