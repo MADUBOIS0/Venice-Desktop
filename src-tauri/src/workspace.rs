@@ -2,14 +2,14 @@
 //! dossier de projet choisi par l'utilisateur via la boîte de dialogue native.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ignore::WalkBuilder;
 use regex::Regex;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::shell::Shell;
@@ -22,6 +22,8 @@ const MAX_LINE_CHARS: usize = 2000;
 pub const MAX_LIST_ENTRIES: usize = 500;
 pub const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_OUTPUT_CHARS: usize = 30_000;
+/// Octets conservés par flux (stdout / stderr) d'une commande ; au-delà, la sortie est lue et jetée.
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Retire le préfixe « verbatim » `\\?\` que `canonicalize()` ajoute sous Windows :
 /// beaucoup de programmes (cmd.exe, scripts npm…) le refusent comme dossier courant.
@@ -61,30 +63,75 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// Partage réseau (serveur, partage) d'un préfixe Windows UNC, en minuscules
+/// (les noms UNC ne sont pas sensibles à la casse).
+fn unc_share(prefix: Prefix<'_>) -> Option<(String, String)> {
+    match prefix {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Some((server.to_string_lossy().to_lowercase(), share.to_string_lossy().to_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+/// Vrai si `p` commence par un préfixe Windows réseau ou de périphérique (`\\srv\partage`,
+/// `\\?\UNC\…`, `\\.\…`, `\\?\GLOBALROOT\…`) qui n'est pas celui du dossier de projet.
+/// Contrôle purement lexical : le simple fait d'interroger un tel chemin (`exists()`…)
+/// déclenche une authentification SMB/WebDAV et divulgue le hachage NTLM de l'utilisateur,
+/// il faut donc le refuser avant tout accès au système de fichiers.
+/// Toujours faux hors Windows (aucun préfixe n'y est reconnu).
+fn foreign_prefix(root: &Path, p: &Path) -> bool {
+    let Some(Component::Prefix(pre)) = p.components().next() else { return false };
+    let kind = pre.kind();
+    if matches!(kind, Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return false;
+    }
+    let root_kind = match root.components().next() {
+        Some(Component::Prefix(r)) => Some(r.kind()),
+        _ => None,
+    };
+    match (unc_share(kind), root_kind.and_then(unc_share)) {
+        (Some(a), Some(b)) => a != b,
+        _ => root_kind != Some(kind),
+    }
+}
+
 /// Résout un chemin relatif (ou absolu) en garantissant qu'il reste dans `root`,
 /// y compris à travers les liens symboliques.
 pub fn resolve(root: &Path, rel: &str) -> R<PathBuf> {
     let root = root.canonicalize().map_err(|e| format!("Dossier de projet introuvable : {e}"))?;
     let rel = rel.trim();
+    let denied = || format!("Accès refusé : {rel} est en dehors du dossier de projet");
     let candidate = if rel.is_empty() || rel == "." {
         root.clone()
     } else {
         let p = Path::new(rel);
+        if foreign_prefix(&root, p) {
+            return Err(denied());
+        }
         normalize(&if p.is_absolute() { p.to_path_buf() } else { root.join(p) })
     };
+    // Chemins réseau / périphériques Windows : refus avant tout accès disque.
+    if foreign_prefix(&root, &candidate) {
+        return Err(denied());
+    }
     // On remonte jusqu'au premier ancêtre existant pour suivre les liens symboliques.
+    // `symlink_metadata` (et non `exists()`, qui suit les liens) : un lien symbolique
+    // cassé n'est pas « absent ». Sinon il serait considéré comme un fichier à créer
+    // dans le projet alors que `fs::write` suivrait le lien vers sa cible extérieure.
     let mut existing = candidate.as_path();
     let mut tail = Vec::new();
-    while !existing.exists() {
+    while fs::symlink_metadata(existing).is_err() {
         tail.push(existing.file_name().ok_or("Chemin invalide")?.to_owned());
         existing = existing.parent().ok_or("Chemin invalide")?;
     }
-    let mut real = existing.canonicalize().map_err(|e| e.to_string())?;
+    // Un lien cassé (ou inaccessible) échoue ici : on refuse plutôt que de deviner sa cible.
+    let mut real = existing.canonicalize().map_err(|e| format!("Accès refusé : {rel} ({e})"))?;
     for t in tail.iter().rev() {
         real.push(t);
     }
     if !real.starts_with(&root) {
-        return Err(format!("Accès refusé : {rel} est en dehors du dossier de projet"));
+        return Err(denied());
     }
     Ok(real)
 }
@@ -127,16 +174,43 @@ pub fn list_files(root: &Path, path: &str, depth: usize) -> R<String> {
     Ok(out)
 }
 
-pub fn read_file(root: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> R<String> {
-    let p = resolve(root, path)?;
-    let meta = fs::metadata(&p).map_err(|e| format!("{path} : {e}"))?;
+/// Contenu d'un fichier ordinaire, borné à `MAX_READ_BYTES` (None s'il n'existe pas).
+/// Les fichiers spéciaux sont refusés : un tube nommé bloquerait indéfiniment, `/dev/zero`
+/// (accès système) remplirait la mémoire. La lecture elle-même reste bornée si le fichier grossit.
+fn read_bounded(p: &Path, path: &str) -> R<Option<Vec<u8>>> {
+    use std::io::Read;
+    let meta = match fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{path} : {e}")),
+    };
     if meta.is_dir() {
         return Err(format!("{path} est un dossier, utilisez list_files"));
     }
-    if meta.len() > MAX_READ_BYTES {
-        return Err(format!("{path} est trop volumineux ({} Mo)", meta.len() / 1_048_576));
+    if !meta.is_file() {
+        return Err(format!("{path} n'est pas un fichier ordinaire"));
     }
-    let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+    let too_big = |n: u64| format!("{path} est trop volumineux ({} Mo)", n / 1_048_576);
+    if meta.len() > MAX_READ_BYTES {
+        return Err(too_big(meta.len()));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(p).and_then(|f| f.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| format!("{path} : {e}"))?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(too_big(bytes.len() as u64));
+    }
+    Ok(Some(bytes))
+}
+
+/// Texte actuel d'un fichier à modifier (erreur s'il est absent ou n'est pas en UTF-8).
+fn read_text(p: &Path, path: &str) -> R<String> {
+    let bytes = read_bounded(p, path)?.ok_or_else(|| format!("{path} : fichier introuvable"))?;
+    String::from_utf8(bytes).map_err(|_| format!("{path} n'est pas un fichier texte UTF-8"))
+}
+
+pub fn read_file(root: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> R<String> {
+    let p = resolve(root, path)?;
+    let bytes = read_bounded(&p, path)?.ok_or_else(|| format!("{path} : fichier introuvable"))?;
     number_lines(path, &bytes, offset, limit)
 }
 
@@ -243,20 +317,20 @@ pub fn apply_edit(current: &str, old: &str, new: &str, replace_all: bool) -> R<S
 /// Calcule le diff d'une modification sans rien écrire (pour l'approbation).
 pub fn preview_write(root: &Path, path: &str, content: &str) -> R<String> {
     let p = resolve(root, path)?;
-    let old = fs::read_to_string(&p).unwrap_or_default();
+    let old = read_bounded(&p, path)?.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     Ok(unified_diff(path, &old, content))
 }
 
 pub fn preview_edit(root: &Path, path: &str, old: &str, new: &str, replace_all: bool) -> R<String> {
     let p = resolve(root, path)?;
-    let current = fs::read_to_string(&p).map_err(|e| format!("{path} : {e}"))?;
+    let current = read_text(&p, path)?;
     let updated = apply_edit(&current, old, new, replace_all)?;
     Ok(unified_diff(path, &current, &updated))
 }
 
 pub fn write_file(root: &Path, path: &str, content: &str) -> R<(String, String)> {
     let p = resolve(root, path)?;
-    let old = fs::read_to_string(&p).ok();
+    let old = read_bounded(&p, path)?.map(|b| String::from_utf8_lossy(&b).into_owned());
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -271,7 +345,7 @@ pub fn write_file(root: &Path, path: &str, content: &str) -> R<(String, String)>
 
 pub fn edit_file(root: &Path, path: &str, old: &str, new: &str, replace_all: bool) -> R<(String, String)> {
     let p = resolve(root, path)?;
-    let current = fs::read_to_string(&p).map_err(|e| format!("{path} : {e}"))?;
+    let current = read_text(&p, path)?;
     let updated = apply_edit(&current, old, new, replace_all)?;
     fs::write(&p, &updated).map_err(|e| e.to_string())?;
     Ok((format!("Fichier {path} modifié."), unified_diff(path, &current, &updated)))
@@ -314,18 +388,10 @@ pub async fn run_command(root: &Path, shell: &Shell, command: &str, timeout_secs
 
     let mut child = cmd.spawn().map_err(|e| format!("Lancement impossible : {e}"))?;
     let pid = child.id();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let read_out = async move {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b).await;
-        b
-    };
-    let read_err = async move {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b).await;
-        b
-    };
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let read_out = read_capped(stdout);
+    let read_err = read_capped(stderr);
     let run = async {
         let (o, e, status) = tokio::join!(read_out, read_err, child.wait());
         (o, e, status)
@@ -363,7 +429,35 @@ pub async fn run_command(root: &Path, shell: &Shell, command: &str, timeout_secs
         }
     };
     let status = status.map_err(|e| e.to_string())?;
-    Ok(format_output(status.code(), &o, &String::from_utf8_lossy(&e)))
+    let (o, o_cut) = o;
+    let (e, e_cut) = e;
+    let mut out = format_output(status.code(), &o, &String::from_utf8_lossy(&e));
+    if o_cut || e_cut {
+        out.push_str(&format!("\n[… sortie tronquée : au-delà de {} Mo par flux, le reste a été ignoré]", MAX_CAPTURE_BYTES / 1_048_576));
+    }
+    Ok(out)
+}
+
+/// Lit un flux jusqu'au bout en ne conservant que ses `MAX_CAPTURE_BYTES` premiers octets
+/// (vrai en second si la suite a été ignorée). Le reste est lu puis jeté : la mémoire reste
+/// bornée (`yes` jusqu'au délai max…) sans que le processus ne bloque sur un tube plein.
+async fn read_capped<Rd: AsyncRead + Unpin>(mut reader: Rd) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = MAX_CAPTURE_BYTES.saturating_sub(kept.len());
+                if n > room {
+                    truncated = true;
+                }
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+    (kept, truncated)
 }
 
 /// Résultat d'une commande pour le modèle : code de sortie puis sorties fusionnées (tronquées).
@@ -418,6 +512,111 @@ mod tests {
         }
     }
 
+    /// Un lien symbolique cassé ne doit pas être pris pour un fichier à créer :
+    /// `fs::write` suivrait le lien vers sa cible hors du projet.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_refused() {
+        let d = tmp();
+        let dehors = std::env::temp_dir().join(format!("md-ws-dehors-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dehors).unwrap();
+        let cible = dehors.join("authorized_keys");
+        std::os::unix::fs::symlink(&cible, d.join("notes.md")).unwrap();
+        assert!(resolve(&d, "notes.md").is_err());
+        assert!(write_file(&d, "notes.md", "pwned").is_err());
+        assert!(!cible.exists());
+        // Lien cassé utilisé comme dossier intermédiaire.
+        std::os::unix::fs::symlink(dehors.join("absent"), d.join("dossier")).unwrap();
+        assert!(resolve(&d, "dossier/x.txt").is_err());
+        assert!(write_file(&d, "dossier/x.txt", "pwned").is_err());
+        assert!(!dehors.join("absent").exists());
+        // Les liens internes valides et les nouveaux fichiers restent autorisés.
+        std::os::unix::fs::symlink(d.join("src"), d.join("alias")).unwrap();
+        assert!(resolve(&d, "alias/main.rs").is_ok());
+        assert!(write_file(&d, "a/b/nouveau.txt", "ok").is_ok());
+        assert_eq!(fs::read_to_string(d.join("a/b/nouveau.txt")).unwrap(), "ok");
+    }
+
+    /// Chemins réseau / périphériques Windows refusés sans accès disque (fuite NTLM).
+    #[cfg(windows)]
+    #[test]
+    fn unc_paths_are_refused_lexically() {
+        let d = tmp();
+        for p in [
+            r"\\attacker\share\x",
+            r"//attacker/share/x",
+            r"\\?\UNC\attacker\share\x",
+            r"\\.\pipe\x",
+            r"\\.\UNC\attacker\share\x",
+            r"\\?\GLOBALROOT\Device\Mup\attacker\share\x",
+        ] {
+            assert!(resolve(&d, p).is_err(), "{p}");
+        }
+        // Contrôle lexical seul (aucun accès réseau) : même partage que le projet → accepté.
+        let unc_root = Path::new(r"\\?\UNC\srv\Share\projet");
+        assert!(!foreign_prefix(unc_root, Path::new(r"\\SRV\share\projet\x")));
+        assert!(!foreign_prefix(unc_root, Path::new(r"\\?\UNC\srv\share\projet\x")));
+        assert!(foreign_prefix(unc_root, Path::new(r"\\autre\share\projet\x")));
+        assert!(foreign_prefix(unc_root, Path::new(r"\\.\pipe\x")));
+        let disk_root = Path::new(r"\\?\C:\projet");
+        assert!(!foreign_prefix(disk_root, Path::new(r"C:\Windows\win.ini")));
+        assert!(!foreign_prefix(disk_root, Path::new(r"\\?\C:\projet\x")));
+        assert!(!foreign_prefix(disk_root, Path::new("src/main.rs")));
+        assert!(foreign_prefix(disk_root, Path::new(r"\\srv\share\x")));
+        // Les chemins locaux du projet fonctionnent toujours.
+        assert!(resolve(&d, "src/main.rs").is_ok());
+        assert!(resolve(&d, r"src\main.rs").is_ok());
+    }
+
+    /// Lance `f` dans un fil séparé : échoue (au lieu de bloquer le test) s'il ne rend pas la main.
+    #[cfg(unix)]
+    fn within_5s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{what} : bloqué"))
+    }
+
+    /// Fichiers spéciaux et fichiers énormes : ni blocage (tube nommé) ni lecture sans fin
+    /// (`/dev/zero` via l'accès système), y compris pour le diff calculé avant approbation.
+    #[cfg(unix)]
+    #[test]
+    fn special_and_huge_files_are_not_read() {
+        let d = tmp();
+        let fifo = d.join("tube");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let r = d.clone();
+        let res = within_5s("read_file(tube)", move || {
+            (read_file(&r, "tube", None, None), preview_write(&r, "tube", "x"), write_file(&r, "tube", "x"), preview_edit(&r, "tube", "a", "b", false))
+        });
+        assert!(res.0.is_err() && res.1.is_err() && res.2.is_err() && res.3.is_err(), "{res:?}");
+        // Accès système (racine « / ») : /dev/zero ne doit pas être lu jusqu'à épuisement de la mémoire.
+        let res = within_5s("/dev/zero", || (read_file(Path::new("/"), "/dev/zero", None, None), preview_write(Path::new("/"), "/dev/zero", "x")));
+        assert!(res.0.is_err() && res.1.is_err(), "{res:?}");
+        // Fichier ordinaire au-delà de la limite : refusé avant lecture, aussi pour le diff d'approbation.
+        let gros = fs::File::create(d.join("gros.log")).unwrap();
+        gros.set_len(MAX_READ_BYTES + 1).unwrap();
+        assert!(read_file(&d, "gros.log", None, None).unwrap_err().contains("trop volumineux"));
+        assert!(preview_write(&d, "gros.log", "x").unwrap_err().contains("trop volumineux"));
+        assert!(preview_edit(&d, "gros.log", "a", "b", false).unwrap_err().contains("trop volumineux"));
+        assert!(edit_file(&d, "gros.log", "a", "b", false).unwrap_err().contains("trop volumineux"));
+        // Les cas ordinaires restent inchangés.
+        assert!(preview_write(&d, "neuf.txt", "x").unwrap().contains("+x"));
+        assert!(read_file(&d, "absent.txt", None, None).is_err());
+        assert!(edit_file(&d, "absent.txt", "a", "b", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn captured_output_is_capped() {
+        let data = vec![b'a'; MAX_CAPTURE_BYTES + 100_000];
+        let (kept, cut) = read_capped(&data[..]).await;
+        assert_eq!(kept.len(), MAX_CAPTURE_BYTES);
+        assert!(cut);
+        let (kept, cut) = read_capped(&b"court"[..]).await;
+        assert_eq!(kept, b"court");
+        assert!(!cut);
+    }
+
     #[test]
     fn edit_requires_unique_match() {
         let d = tmp();
@@ -455,6 +654,8 @@ mod tests {
         assert!(out.contains("err"));
         let err = run_command(&d, &sh, "sleep 5", 1, Arc::new(Notify::new())).await.unwrap_err();
         assert!(err.contains("Délai"));
+        let big = run_command(&d, &sh, "yes | head -c 3000000", 30, Arc::new(Notify::new())).await.unwrap();
+        assert!(big.contains("Code de sortie : 0") && big.contains("sortie tronquée"), "{big}");
     }
 
     /// Exécuté par la CI Windows : chaque shell disponible doit lancer une commande
