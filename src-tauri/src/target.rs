@@ -35,9 +35,14 @@ const GUARD_EXIT: i32 = 45;
 /// `$(…)` retire les retours à la ligne finaux : sans le témoin `.`, un lien vers le voisin
 /// « <racine>\n » passerait pour la racine elle-même. `md_real` renvoie donc son résultat dans
 /// `md_v` plutôt que sur sa sortie.
+///
+/// Le témoin ne suffit pas partout : le `readlink -f` de BSD/macOS n'ajoute pas de retour à la
+/// ligne quand le chemin résolu en finit déjà par un, si bien que « X » et « X\n » y donnent la
+/// même sortie. Le chemin obtenu doit donc désigner le même fichier que le chemin résolu
+/// (`-ef`, même périphérique et même inode) ; sinon, refus. Un `test` sans `-ef` refuse aussi.
 const SH_GUARD: &str = r#"md_real() {
   case "$1" in /*) ;; *) return 1;; esac
-  if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; return 0; fi
+  if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; [ ! -e "$1" ] || [ "$md_v" -ef "$1" ]; return; fi
   md_p=$1 md_t=
   while [ ! -e "$md_p" ] && [ ! -L "$md_p" ]; do
     md_t=/${md_p##*/}$md_t
@@ -47,6 +52,7 @@ const SH_GUARD: &str = r#"md_real() {
   md_v=$(readlink -f -- "$md_p" 2>/dev/null && echo .) || md_v=$(realpath -- "$md_p" 2>/dev/null && echo .) || return 1
   [ "$md_v" != . ] || return 1
   md_v=${md_v%?.}
+  [ ! -e "$md_p" ] || [ "$md_v" -ef "$md_p" ] || return 1
   md_v=${md_v%/}$md_t
   [ -n "$md_v" ] || md_v=/
 }
@@ -610,7 +616,11 @@ mod tests {
         std::os::unix::fs::symlink(&voisin, root.join("nl")).unwrap();
         let root_s = root.display().to_string();
         // Sans `realpath -m` (BusyBox, macOS) : repli sur `readlink -f`.
-        for prefix in ["", "realpath() { return 1; }\n"] {
+        // `readlink -f` de BSD/macOS (simulé ici) : pas de retour à la ligne ajouté quand le
+        // chemin résolu en finit déjà par un ; « X » et « X\n » donnent alors la même sortie.
+        let bsd_readlink = "realpath() { return 1; }\nreadlink() { md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
+                            case \"$md_b\" in *'\n') printf '%s' \"$md_b\";; *) printf '%s\\n' \"$md_b\";; esac; }\n";
+        for prefix in ["", "realpath() { return 1; }\n", bsd_readlink] {
             let guard = |p: &str| {
                 let script = format!("{prefix}MD_ROOT={}\n{SH_GUARD}md_guard {}", quote(&root_s), quote(&format!("{root_s}/{p}")));
                 std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.code()
