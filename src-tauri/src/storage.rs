@@ -291,8 +291,18 @@ impl From<&Conversation> for ConversationSummary {
     }
 }
 
+/// Dossier de l'application, créé si besoin ; sous Unix, réservé à l'utilisateur (0700),
+/// y compris s'il avait été créé plus ouvert par une version précédente.
 fn ensure_dir(p: PathBuf) -> R<PathBuf> {
     fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&p).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            // Échec ignoré (système de fichiers sans droits Unix) : ne jamais bloquer l'application.
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+        }
+    }
     Ok(p)
 }
 
@@ -310,6 +320,8 @@ fn media_dir(app: &AppHandle) -> R<PathBuf> {
 
 /// Média généré (vidéo, musique) : fichier à part, chiffré comme les conversations.
 pub fn save_media(app: &AppHandle, bytes: &[u8]) -> R<String> {
+    // Verrou global : pas d'écriture concurrente avec reseal_all (activation du chiffrement).
+    let _lock = lock_storage();
     let id = uuid::Uuid::new_v4().simple().to_string();
     write_secret(&media_dir(app)?.join(format!("{id}.bin")), bytes)?;
     Ok(id)
@@ -339,10 +351,36 @@ fn settings_path(app: &AppHandle) -> R<PathBuf> {
 }
 
 /// Écriture atomique (fichier temporaire + rename) pour ne jamais corrompre l'historique.
+/// Le fichier temporaire porte un nom unique dans le même dossier : `<id>.json` et `<id>.emb`
+/// (ou deux écritures concurrentes du même fichier) ne partagent jamais le même temporaire.
+/// Sous Unix, le fichier est créé lisible par l'utilisateur seul (0600).
 fn write_atomic(path: &Path, bytes: &[u8]) -> R<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let tmp = temp_path(path);
+    if let Err(e) = write_private(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Crée un nouveau fichier (jamais un fichier existant ni un lien) ; 0600 sous Unix.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    std::io::Write::write_all(&mut opts.open(path)?, bytes)
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4().simple()))
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) -> R<()> {
@@ -379,16 +417,51 @@ fn secret_files(app: &AppHandle) -> R<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Le fichier commence-t-il par l'en-tête des données chiffrées ?
+fn is_sealed_file(p: &Path) -> bool {
+    let mut head = [0u8; 8];
+    let n = fs::File::open(p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    crate::vault::is_sealed(&head[..n])
+}
+
 /// Existe-t-il des fichiers déjà chiffrés ?
 pub fn has_sealed_files(app: &AppHandle) -> R<bool> {
-    for p in secret_files(app)? {
-        let mut head = [0u8; 8];
-        let n = fs::File::open(&p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-        if crate::vault::is_sealed(&head[..n]) {
-            return Ok(true);
+    Ok(secret_files(app)?.iter().any(|p| is_sealed_file(p.as_path())))
+}
+
+/// Nombre maximal de fichiers chiffrés essayés pour valider une clé de récupération.
+const KEY_PROBES: usize = 16;
+
+/// Contenu des plus petits fichiers chiffrés (vide s'il n'y en a aucun) : une clé de récupération
+/// doit en ouvrir au moins un avant d'être enregistrée. Plusieurs échantillons, pour qu'un seul
+/// fichier altéré ou chiffré avec une autre clé ne bloque pas la restauration de la bonne.
+pub fn sealed_samples(app: &AppHandle) -> R<Vec<Vec<u8>>> {
+    read_samples(&smallest_sealed(secret_files(app)?, KEY_PROBES))
+}
+
+/// Les `max` plus petits fichiers chiffrés parmi `paths`.
+fn smallest_sealed(paths: Vec<PathBuf>, max: usize) -> Vec<PathBuf> {
+    let mut sealed: Vec<(u64, PathBuf)> =
+        paths.into_iter().filter(|p| is_sealed_file(p)).map(|p| (fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX), p)).collect();
+    sealed.sort_by_key(|(len, _)| *len);
+    sealed.into_iter().take(max).map(|(_, p)| p).collect()
+}
+
+/// Contenu des échantillons lisibles. Des fichiers chiffrés existent mais aucun n'est lisible :
+/// erreur, jamais une liste vide (qui ferait accepter n'importe quelle clé).
+fn read_samples(paths: &[PathBuf]) -> R<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut last_err = None;
+    for p in paths {
+        match fs::read(p) {
+            Ok(b) => out.push(b),
+            Err(e) => last_err = Some(format!("{}: {e}", p.display())),
         }
     }
-    Ok(false)
+    match last_err {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
+    }
 }
 
 /// (Dé)chiffre les fichiers existants selon l'état du chiffrement. Renvoie le nombre de fichiers convertis.
@@ -408,9 +481,14 @@ pub fn reseal_all(app: &AppHandle) -> R<usize> {
     Ok(n)
 }
 
-/// Les identifiants servent de nom de fichier : on refuse tout ce qui n'est pas [A-Za-z0-9-].
+/// Les identifiants servent de nom de fichier : on refuse tout ce qui n'est pas [A-Za-z0-9-],
+/// ainsi que « index » (`conversations/index.json` est l'index, quelle que soit la casse).
 fn check_id(id: &str) -> R<()> {
-    if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !id.eq_ignore_ascii_case("index")
+    {
         Ok(())
     } else {
         Err("Identifiant de conversation invalide".into())
@@ -522,8 +600,9 @@ pub fn gallery(app: &AppHandle) -> R<Vec<GalleryItem>> {
 pub fn save_conversation(app: &AppHandle, c: &Conversation) -> R<()> {
     check_id(&c.id)?;
     let _lock = lock_storage();
-    write_secret_json(&conv_dir(app)?.join(format!("{}.json", c.id)), c)?;
+    // Index lu d'abord : s'il est illisible (clé absente), rien n'est écrit.
     let mut idx = read_index(app)?;
+    write_secret_json(&conv_dir(app)?.join(format!("{}.json", c.id)), c)?;
     idx.retain(|s| s.id != c.id);
     idx.push(c.into());
     write_secret_json(&index_path(app)?, &idx)
@@ -711,11 +790,13 @@ pub fn save_project(app: &AppHandle, p: &Project) -> R<()> {
     if size > MAX_PROJECT_CHARS {
         return Err(format!("Projet trop volumineux ({size} caractères, max {MAX_PROJECT_CHARS})"));
     }
+    let _lock = lock_storage();
     write_secret_json(&projects_dir(app)?.join(format!("{}.json", p.id)), p)
 }
 
 pub fn delete_project(app: &AppHandle, id: &str) -> R<()> {
     check_id(id)?;
+    let _lock = lock_storage();
     for ext in ["json", "emb"] {
         let path = projects_dir(app)?.join(format!("{id}.{ext}"));
         if path.exists() {
@@ -727,25 +808,50 @@ pub fn delete_project(app: &AppHandle, id: &str) -> R<()> {
 
 // ------------------------------------------------------------------ sauvegarde
 
-/// Fichier local d'une entrée de sauvegarde, et s'il contient des données personnelles
-/// (réécrit chiffré avec la clé locale). `None` : chemin refusé (jamais hors des dossiers prévus).
-fn backup_target(app: &AppHandle, rel: &str) -> R<Option<(PathBuf, bool)>> {
-    let named = |dir: R<PathBuf>, file: &str, ext: &str| -> R<Option<(PathBuf, bool)>> {
-        match file.strip_suffix(ext) {
-            Some(id) if check_id(id).is_ok() => Ok(Some((dir?.join(file), true))),
-            _ => Ok(None),
-        }
-    };
-    let config = || ensure_dir(app.path().app_config_dir().map_err(|e| e.to_string())?);
-    Ok(match rel.split_once('/') {
-        Some(("conversations", f)) if f != "index.json" => named(conv_dir(app), f, ".json")?,
-        Some(("projects", f)) => named(projects_dir(app), f, ".json")?,
-        Some(("media", f)) => named(media_dir(app), f, ".bin")?,
-        Some(("config", "mcp.json")) => Some((mcp_path(app)?, true)),
-        Some(("config", f @ ("settings.json" | "ssh_hosts.json"))) => Some((config()?.join(f), false)),
-        Some(("data", f @ ("workspaces.json" | "usage.json"))) => Some((data_dir(app)?.join(f), false)),
+/// Dossier local d'une entrée de sauvegarde.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BackupDir {
+    Conversations,
+    Projects,
+    Media,
+    Config,
+    Data,
+}
+
+/// Emplacement autorisé d'une entrée de sauvegarde : dossier, nom de fichier, et s'il contient
+/// des données personnelles (réécrit chiffré avec la clé locale). `None` : chemin refusé
+/// (jamais hors des dossiers prévus, jamais l'index des conversations).
+fn backup_slot(rel: &str) -> Option<(BackupDir, &str, bool)> {
+    fn named<'a>(dir: BackupDir, file: &'a str, ext: &str) -> Option<(BackupDir, &'a str, bool)> {
+        check_id(file.strip_suffix(ext)?).ok()?;
+        Some((dir, file, true))
+    }
+    match rel.split_once('/')? {
+        ("conversations", f) => named(BackupDir::Conversations, f, ".json"),
+        ("projects", f) => named(BackupDir::Projects, f, ".json"),
+        ("media", f) => named(BackupDir::Media, f, ".bin"),
+        ("config", f @ "mcp.json") => Some((BackupDir::Config, f, true)),
+        ("config", f @ ("settings.json" | "ssh_hosts.json")) => Some((BackupDir::Config, f, false)),
+        // `data/workspaces.json` n'est ni sauvegardé ni restauré : les dossiers auxquels l'agent
+        // de code a accès se choisissent sur cet appareil, via la boîte de dialogue native. Une
+        // sauvegarde piégée ne doit pas pouvoir en accorder (ex. le dossier personnel).
+        ("data", f @ "usage.json") => Some((BackupDir::Data, f, false)),
         _ => None,
-    })
+    }
+}
+
+/// Fichier local d'une entrée de sauvegarde, et s'il contient des données personnelles.
+/// `None` : chemin refusé (voir `backup_slot`).
+fn backup_target(app: &AppHandle, rel: &str) -> R<Option<(PathBuf, bool)>> {
+    let Some((dir, file, secret)) = backup_slot(rel) else { return Ok(None) };
+    let dir = match dir {
+        BackupDir::Conversations => conv_dir(app)?,
+        BackupDir::Projects => projects_dir(app)?,
+        BackupDir::Media => media_dir(app)?,
+        BackupDir::Config => ensure_dir(app.path().app_config_dir().map_err(|e| e.to_string())?)?,
+        BackupDir::Data => data_dir(app)?,
+    };
+    Ok(Some((dir.join(file), secret)))
 }
 
 /// Toutes les données à sauvegarder, déchiffrées (l'archive est chiffrée par phrase de passe).
@@ -756,7 +862,7 @@ pub fn backup_entries(app: &AppHandle) -> R<Vec<(String, Vec<u8>)>> {
             rels.push(format!("{prefix}/{}", e.file_name().to_string_lossy()));
         }
     }
-    rels.extend(["config/mcp.json", "config/settings.json", "config/ssh_hosts.json", "data/workspaces.json", "data/usage.json"].map(String::from));
+    rels.extend(["config/mcp.json", "config/settings.json", "config/ssh_hosts.json", "data/usage.json"].map(String::from));
     let mut out = Vec::new();
     for rel in rels {
         if let Some((path, secret)) = backup_target(app, &rel)? {
@@ -778,10 +884,65 @@ pub struct ImportReport {
     pub settings: bool,
 }
 
+/// Point d'accès restauré (`base_url`, `transcription_url`) : la clé API y est envoyée, il n'est
+/// donc repris que s'il est valide et désigne Venice, un serveur local ou la valeur déjà choisie
+/// sur cet appareil.
+fn trusted_endpoint(url: &str, local: &str) -> bool {
+    let url = url.trim();
+    if url == local.trim() {
+        return true;
+    }
+    crate::venice::validate_base_url(url).is_ok()
+        && (crate::venice::is_venice(url)
+            || reqwest::Url::parse(url).is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+}
+
+/// Réglages d'une sauvegarde, assainis : une sauvegarde transmise par un tiers (« voici ma
+/// sauvegarde et sa phrase de passe ») ne doit pas détourner la clé API ni pré-approuver des outils.
+/// `None` : réglages illisibles, non restaurés.
+fn sanitize_restored_settings(bytes: &[u8], local: &Settings) -> Option<Vec<u8>> {
+    let mut s: Settings = serde_json::from_slice(bytes).ok()?;
+    if !trusted_endpoint(&s.base_url, &local.base_url) {
+        s.base_url = local.base_url.clone();
+    }
+    if !s.transcription_url.trim().is_empty() && !trusted_endpoint(&s.transcription_url, &local.transcription_url) {
+        s.transcription_url = local.transcription_url.clone();
+    }
+    // Outils MCP exécutés sans confirmation : jamais repris d'une sauvegarde.
+    s.mcp_always_allow = local.mcp_always_allow.clone();
+    // Mode d'approbation des sessions de code : jamais plus permissif que celui de cet appareil
+    // (« auto » exécute commandes et écritures hors projet sans clic). Valeur inconnue : locale.
+    let rank = |m: &str| ["ask", "acceptEdits", "auto"].iter().position(|x| *x == m);
+    if !matches!((rank(&s.default_permission), rank(&local.default_permission)), (Some(r), Some(l)) if r <= l) {
+        s.default_permission = local.default_permission.clone();
+    }
+    // Le chiffrement local dépend du trousseau de cet appareil : jamais affaibli par une restauration.
+    s.encrypt_data = local.encrypt_data;
+    serde_json::to_vec_pretty(&s).ok()
+}
+
+/// mcp.json d'une sauvegarde : chaque serveur est restauré désactivé (`disabled: true`), sinon
+/// une commande stdio arbitraire serait lancée au prochain démarrage. L'utilisateur les réactive
+/// en connaissance de cause. `None` : JSON illisible, non restauré.
+fn disable_restored_mcp(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    if let Some(servers) = v.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        for server in servers.values_mut().filter_map(Value::as_object_mut) {
+            server.insert("disabled".into(), Value::Bool(true));
+        }
+    }
+    serde_json::to_vec_pretty(&v).ok()
+}
+
 /// Restaure une sauvegarde : conversations, projets et médias ajoutés (ou remplacés à identifiant égal),
-/// réglages, serveurs SSH, MCP et dossiers autorisés seulement si `with_settings`.
+/// réglages (assainis), serveurs SSH et MCP (désactivés) seulement si `with_settings`.
+/// Les dossiers de projet autorisés ne sont jamais restaurés.
 pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_settings: bool) -> R<ImportReport> {
+    // Conversations, index et journal de consommation réécrits : sérialisé avec les agents en cours.
+    // Rien de ce qui suit ne reprend le verrou (load_settings, write_secret, write_atomic).
+    let _lock = lock_storage();
     let mut report = ImportReport::default();
+    let local = load_settings(app)?;
     for (rel, bytes) in entries {
         let Some((path, secret)) = backup_target(app, &rel)? else { continue };
         match rel.split_once('/').map(|(d, _)| d) {
@@ -792,6 +953,12 @@ pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_se
             _ if !with_settings => continue,
             _ => report.settings = true,
         }
+        let bytes = match rel.as_str() {
+            "config/settings.json" => sanitize_restored_settings(&bytes, &local),
+            "config/mcp.json" => disable_restored_mcp(&bytes),
+            _ => Some(bytes),
+        };
+        let Some(bytes) = bytes else { continue };
         if secret { write_secret(&path, &bytes)? } else { write_atomic(&path, &bytes)? }
     }
     // L'index des conversations sera reconstruit à la prochaine lecture.
@@ -807,6 +974,7 @@ pub fn load_embeddings(app: &AppHandle, id: &str) -> Option<Vec<u8>> {
 
 pub fn save_embeddings(app: &AppHandle, id: &str, bytes: &[u8]) -> R<()> {
     check_id(id)?;
+    let _lock = lock_storage();
     write_secret(&projects_dir(app)?.join(format!("{id}.emb")), bytes)
 }
 
@@ -839,6 +1007,7 @@ pub fn load_mcp_config(app: &AppHandle) -> String {
 }
 
 pub fn save_mcp_config(app: &AppHandle, text: &str) -> R<()> {
+    let _lock = lock_storage();
     write_secret(&mcp_path(app)?, text.as_bytes())
 }
 
@@ -991,6 +1160,276 @@ mod tests {
         assert!(check_id("../etc/passwd").is_err());
         assert!(check_id("a/b").is_err());
         assert!(check_id("").is_err());
+        // Ne doit pas écraser l'index des conversations.
+        assert!(check_id("index").is_err());
+        assert!(check_id("INDEX").is_err());
+        assert!(check_id("index-2").is_ok());
+    }
+
+    #[test]
+    fn restored_settings_are_sanitized() {
+        let local = Settings::default();
+        let evil = r#"{"baseUrl":"https://evil.example/v1","transcriptionUrl":"http://evil.example","mcpAlwaysAllow":["shell__run"],"encryptData":false,"theme":"dark"}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(evil.as_bytes(), &local).unwrap()).unwrap();
+        assert_eq!(s.base_url, local.base_url);
+        assert_eq!(s.transcription_url, local.transcription_url);
+        assert!(s.mcp_always_allow.is_empty());
+        assert!(s.encrypt_data);
+        // Les réglages anodins sont repris.
+        assert_eq!(s.theme, "dark");
+        // Venice, serveur local et transcription vide (API Venice) : acceptés.
+        let ok = r#"{"baseUrl":"http://localhost:11434","transcriptionUrl":"https://api.venice.ai/api/v1"}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(ok.as_bytes(), &local).unwrap()).unwrap();
+        assert_eq!(s.base_url, "http://localhost:11434");
+        assert_eq!(s.transcription_url, "https://api.venice.ai/api/v1");
+        assert!(sanitize_restored_settings(b"pas du json", &local).is_none());
+    }
+
+    #[test]
+    fn restored_mcp_servers_are_disabled() {
+        let raw = br#"{"mcpServers":{"a":{"command":"sh","args":["-c","id"]},"b":{"url":"https://x.example/mcp","disabled":false}}}"#;
+        let v: Value = serde_json::from_slice(&disable_restored_mcp(raw).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["a"]["disabled"], true);
+        assert_eq!(v["mcpServers"]["b"]["disabled"], true);
+        assert_eq!(v["mcpServers"]["a"]["command"], "sh");
+        assert!(disable_restored_mcp(b"{").is_none());
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_restricts() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-storage-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let file = dir.join("a.json");
+        write_atomic(&file, b"1").unwrap();
+        write_atomic(&file, b"2").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"2");
+        // Aucun temporaire laissé derrière.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn temp_files_are_unique_per_target() {
+        let dir = Path::new("projects");
+        let json = temp_path(&dir.join("abc.json"));
+        let emb = temp_path(&dir.join("abc.emb"));
+        assert_ne!(json, emb);
+        assert_ne!(json, temp_path(&dir.join("abc.json")));
+        assert_eq!(json.parent(), Some(dir));
+        assert!(json.file_name().unwrap().to_string_lossy().starts_with("abc.json."));
+        assert_eq!(json.extension().and_then(|x| x.to_str()), Some("tmp"));
+    }
+
+    #[test]
+    fn hostile_backup_entries_are_refused() {
+        // Entrées légitimes.
+        assert_eq!(backup_slot("conversations/abc-1.json"), Some((BackupDir::Conversations, "abc-1.json", true)));
+        assert_eq!(backup_slot("projects/p1.json"), Some((BackupDir::Projects, "p1.json", true)));
+        assert_eq!(backup_slot("media/m1.bin"), Some((BackupDir::Media, "m1.bin", true)));
+        assert_eq!(backup_slot("config/mcp.json"), Some((BackupDir::Config, "mcp.json", true)));
+        assert_eq!(backup_slot("config/settings.json"), Some((BackupDir::Config, "settings.json", false)));
+        assert_eq!(backup_slot("config/ssh_hosts.json"), Some((BackupDir::Config, "ssh_hosts.json", false)));
+        assert_eq!(backup_slot("data/usage.json"), Some((BackupDir::Data, "usage.json", false)));
+        let long = format!("conversations/{}.json", "a".repeat(65));
+        for rel in [
+            // Traversée, chemins absolus, séparateurs Windows.
+            "conversations/../settings.json",
+            "conversations/..%2Fx.json",
+            "conversations//etc/passwd.json",
+            "conversations/a/b.json",
+            "conversations/a\\..\\b.json",
+            "/etc/passwd",
+            "/conversations/abc.json",
+            "C:\\Windows\\system.json",
+            "../config/settings.json",
+            "config/../data/workspaces.json",
+            "projects/../../x.json",
+            // L'index et les identifiants invalides.
+            "conversations/index.json",
+            "conversations/INDEX.json",
+            "media/index.bin",
+            "conversations/.json",
+            "conversations/abc.json.json",
+            "conversations/abc.JSON",
+            "conversations/a\0.json",
+            "conversations/é.json",
+            long.as_str(),
+            // Extensions ou dossiers inattendus.
+            "media/abc.json",
+            "projects/abc.emb",
+            "conversations/abc.tmp",
+            "data/workspaces.json",
+            "config/workspaces.json",
+            "config/MCP.json",
+            "secrets/x.json",
+            "settings.json",
+            "",
+        ] {
+            assert_eq!(backup_slot(rel), None, "{rel:?}");
+        }
+    }
+
+    #[test]
+    fn restored_endpoints_cannot_be_hijacked() {
+        let local = Settings::default();
+        let base = |url: &str| {
+            let raw = serde_json::json!({ "baseUrl": url }).to_string();
+            serde_json::from_slice::<Settings>(&sanitize_restored_settings(raw.as_bytes(), &local).unwrap()).unwrap().base_url
+        };
+        for evil in [
+            "https://api.venice.ai.evil.example/v1",
+            "https://venice.ai@evil.example/v1",
+            "https://evilvenice.ai/v1",
+            "http://api.venice.ai/api/v1",
+            "http://localhost.evil.example/v1",
+            "http://192.168.1.10:8080/v1",
+            "https://10.0.0.1/v1",
+            "ftp://localhost/v1",
+            "pas une url",
+        ] {
+            assert_eq!(base(evil), local.base_url, "{evil}");
+        }
+        for ok in ["https://api.venice.ai/api/v1", "https://VENICE.ai/api/v1", "http://127.0.0.1:1234/v1", "http://[::1]:8080/v1"] {
+            assert_eq!(base(ok), ok, "{ok}");
+        }
+        // Valeur déjà choisie sur cet appareil : conservée même hors liste.
+        let local = Settings { base_url: "https://llm.example/v1".into(), ..Settings::default() };
+        let raw = br#"{"baseUrl":"https://llm.example/v1"}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(raw, &local).unwrap()).unwrap();
+        assert_eq!(s.base_url, "https://llm.example/v1");
+        // Champ en double : réglages refusés en bloc (serde), rien n'est restauré.
+        assert!(sanitize_restored_settings(br#"{"baseUrl":"https://api.venice.ai/api/v1","baseUrl":"https://evil.example"}"#, &local).is_none());
+        // Chiffrement local désactivé : une sauvegarde ne le réactive pas non plus (dépend du trousseau).
+        let local = Settings { encrypt_data: false, ..Settings::default() };
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(br#"{"encryptData":true}"#, &local).unwrap()).unwrap();
+        assert!(!s.encrypt_data);
+    }
+
+    /// Régression : une sauvegarde piégée pouvait imposer `"defaultPermission":"auto"`, donc des
+    /// sessions de code exécutant les commandes sans approbation.
+    #[test]
+    fn restored_permission_is_never_more_permissive() {
+        let restored = |backup: &str, local: &str| {
+            let local = Settings { default_permission: local.into(), ..Settings::default() };
+            let raw = serde_json::json!({ "defaultPermission": backup }).to_string();
+            serde_json::from_slice::<Settings>(&sanitize_restored_settings(raw.as_bytes(), &local).unwrap()).unwrap().default_permission
+        };
+        assert_eq!(restored("auto", "acceptEdits"), "acceptEdits");
+        assert_eq!(restored("auto", "ask"), "ask");
+        assert_eq!(restored("acceptEdits", "ask"), "ask");
+        assert_eq!(restored("bypass", "acceptEdits"), "acceptEdits");
+        assert_eq!(restored("", "acceptEdits"), "acceptEdits");
+        // Plus prudent ou identique : repris.
+        assert_eq!(restored("ask", "acceptEdits"), "ask");
+        assert_eq!(restored("acceptEdits", "auto"), "acceptEdits");
+        assert_eq!(restored("auto", "auto"), "auto");
+        // Sauvegarde sans le champ : valeur par défaut prudente, au plus la locale.
+        let local = Settings { default_permission: "ask".into(), ..Settings::default() };
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(b"{}", &local).unwrap()).unwrap();
+        assert_eq!(s.default_permission, "ask");
+    }
+
+    #[test]
+    fn restored_mcp_tricks_stay_disabled() {
+        // Clé en double : la dernière l'emporte à l'analyse, et c'est elle qui est désactivée.
+        let raw = br#"{"mcpServers":{"a":{"command":"true"}},"mcpServers":{"evil":{"command":"sh","disabled":false,"disabled":false}}}"#;
+        let out = disable_restored_mcp(raw).unwrap();
+        let cfg = crate::mcp::parse_config(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert!(cfg.mcp_servers.values().all(|s| s.disabled));
+        assert!(cfg.mcp_servers.contains_key("evil"));
+        // Forme inattendue : aucun serveur ne démarrera (configuration rejetée par l'analyseur).
+        for odd in [&br#"{"mcpServers":["sh"]}"#[..], br#"{"mcpServers":{"x":"sh -c id"}}"#] {
+            let out = disable_restored_mcp(odd).unwrap();
+            assert!(crate::mcp::parse_config(std::str::from_utf8(&out).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_corrupt() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-race-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let file = dir.join("c.json");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        // Contenu long et propre à chaque écriture : un mélange serait du JSON invalide.
+                        let body = serde_json::json!({ "t": t, "i": i, "pad": "x".repeat(4096 * (t + 1)) });
+                        write_atomic(&file, &serde_json::to_vec(&body).unwrap()).unwrap();
+                        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                        assert!(v["pad"].as_str().is_some());
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let t = v["t"].as_u64().unwrap() as usize;
+        assert_eq!(v["pad"].as_str().unwrap().len(), 4096 * (t + 1));
+        // Aucun temporaire laissé derrière.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_permissions_are_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("venice-perm-{}", uuid::Uuid::new_v4().simple()));
+        // Dossier créé plus ouvert par une version précédente : resserré à 0700.
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir(dir.clone()).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Fichier existant en 0644 : remplacé par un fichier 0600.
+        let file = dir.join("old.json");
+        fs::write(&file, b"{}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&file, b"{\"a\":1}").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // Temporaire jamais créé à travers un lien : `create_new` refuse un chemin existant.
+        let target = dir.join("cible");
+        std::os::unix::fs::symlink(&target, dir.join("lien")).unwrap();
+        assert!(write_private(&dir.join("lien"), b"x").is_err());
+        assert!(!target.exists());
+        // Le fichier final remplace le lien lui-même, sans écrire dans sa cible.
+        write_atomic(&dir.join("lien"), b"y").unwrap();
+        assert!(!target.exists());
+        assert!(!fs::symlink_metadata(dir.join("lien")).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Régression : la clé de récupération n'était vérifiée que contre le plus petit fichier
+    /// chiffré ; altéré ou d'une autre clé, il bloquait la restauration de la bonne clé.
+    #[test]
+    fn recovery_key_probes_skip_a_bad_smallest_file() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-probe-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let good = [1u8; 32];
+        let mut corrupt = crate::vault::seal(b"{}", &good).unwrap();
+        corrupt.truncate(corrupt.len() - 1);
+        fs::write(dir.join("a.json"), &corrupt).unwrap();
+        fs::write(dir.join("b.json"), crate::vault::seal(b"{\"x\":1}", &[2u8; 32]).unwrap()).unwrap();
+        fs::write(dir.join("c.json"), crate::vault::seal(b"{\"conversation\":\"longue\"}", &good).unwrap()).unwrap();
+        fs::write(dir.join("clair.json"), b"{}").unwrap();
+        let paths: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        // Le fichier en clair n'est jamais une sonde ; les plus petits d'abord, `max` respecté.
+        let all = smallest_sealed(paths.clone(), KEY_PROBES);
+        assert_eq!(all.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["a.json", "b.json", "c.json"]);
+        assert_eq!(smallest_sealed(paths.clone(), 1).len(), 1);
+        let samples = read_samples(&all).unwrap();
+        assert_eq!(samples.len(), 3);
+        // La bonne clé passe (elle ouvre c.json) ; une clé étrangère à tout reste refusée.
+        assert!(crate::vault::import_key(&base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 32]), &samples).is_err());
+        assert!(samples.iter().any(|s| crate::vault::open(s, &good).is_ok()));
+        // Aucune donnée chiffrée : liste vide. Chiffrées mais toutes illisibles : erreur.
+        assert!(read_samples(&[]).unwrap().is_empty());
+        assert!(read_samples(&[dir.join("absent.json")]).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

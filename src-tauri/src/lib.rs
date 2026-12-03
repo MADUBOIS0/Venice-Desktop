@@ -162,6 +162,10 @@ fn save_settings(app: AppHandle, settings: Settings) -> CmdResult<()> {
     if !settings.transcription_url.trim().is_empty() {
         venice::validate_base_url(settings.transcription_url.trim())?;
     }
+    if !settings.encrypt_data {
+        // Chiffrement désactivé : les écritures en clair redeviennent légitimes.
+        vault::set_required(false, false);
+    }
     if settings.encrypt_data != vault::enabled() {
         let res = if settings.encrypt_data {
             enable_encryption(&app).map(|_| ())
@@ -170,7 +174,8 @@ fn save_settings(app: AppHandle, settings: Settings) -> CmdResult<()> {
         };
         match res {
             Ok(()) => *vault::LAST_ERROR.lock().unwrap() = None,
-            // Trousseau indisponible : les réglages sont enregistrés, l'erreur est affichée.
+            // Trousseau indisponible : les réglages sont enregistrés, l'erreur est affichée, et les
+            // données personnelles ne sont plus écrites tant que la clé manque (jamais en clair).
             Err(e) => *vault::LAST_ERROR.lock().unwrap() = Some(e),
         }
     }
@@ -264,15 +269,9 @@ async fn import_backup(app: AppHandle, passphrase: String, with_settings: bool) 
     let report = tauri::async_runtime::spawn_blocking(move || -> CmdResult<storage::ImportReport> {
         let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let entries = backup::open(&data, &passphrase)?;
-        let local = storage::load_settings(&handle)?;
-        let report = storage::restore_entries(&handle, entries, with_settings)?;
-        if report.settings {
-            // Le chiffrement local reste tel quel : il dépend du trousseau de cet appareil.
-            let mut s = storage::load_settings(&handle)?;
-            s.encrypt_data = local.encrypt_data;
-            storage::save_settings(&handle, &s)?;
-        }
-        Ok(report)
+        // Réglages assainis par `restore_entries` : chiffrement local conservé, points d'accès
+        // non fiables écartés, serveurs MCP désactivés, dossiers autorisés jamais restaurés.
+        storage::restore_entries(&handle, entries, with_settings)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -285,7 +284,11 @@ async fn import_backup(app: AppHandle, passphrase: String, with_settings: bool) 
 /// Active le chiffrement puis chiffre les fichiers existants. Ne crée jamais de nouvelle clé
 /// si des données sont déjà chiffrées avec une autre (trousseau perdu) : elles deviendraient irrécupérables.
 fn enable_encryption(app: &AppHandle) -> CmdResult<usize> {
-    if vault::key(false)?.is_none() && storage::has_sealed_files(app)? {
+    // Exigé dès maintenant : même si la clé reste indisponible (trousseau verrouillé), plus
+    // aucune donnée personnelle n'est écrite en clair ; la clé est redemandée à chaque écriture.
+    let sealed = storage::has_sealed_files(app);
+    vault::set_required(true, matches!(sealed, Ok(false)));
+    if vault::key(false)?.is_none() && sealed? {
         return Err("Des données chiffrées existent, mais leur clé est absente du trousseau : restaurez votre clé de récupération (Réglages → Général).".into());
     }
     vault::set_enabled(true)?;
@@ -302,10 +305,12 @@ fn vault_export_key() -> CmdResult<String> {
     vault::export_key()
 }
 
-/// Restaure une clé de récupération puis vérifie qu'elle ouvre bien les données existantes.
+/// Restaure une clé de récupération. Elle doit d'abord ouvrir un fichier chiffré existant :
+/// une clé erronée est refusée sans toucher à celle du trousseau.
 #[tauri::command]
 fn vault_import_key(app: AppHandle, key: String) -> CmdResult<()> {
-    vault::import_key(&key)?;
+    let probes = storage::sealed_samples(&app)?;
+    vault::import_key(&key, &probes)?;
     storage::list_conversations(&app)?;
     if storage::load_settings(&app)?.encrypt_data {
         enable_encryption(&app)?;
@@ -1163,7 +1168,8 @@ pub fn run() {
         .setup(|app| {
             // Chiffrement des données locales : activé avant tout accès aux conversations,
             // puis conversion des fichiers existants (synchrone, pour éviter toute course).
-            if storage::load_settings(app.handle()).map(|s| s.encrypt_data).unwrap_or(false) {
+            // Réglages illisibles : chiffrement exigé (valeur par défaut), jamais d'écriture en clair.
+            if storage::load_settings(app.handle()).map(|s| s.encrypt_data).unwrap_or(true) {
                 match enable_encryption(app.handle()) {
                     Ok(n) if n > 0 => eprintln!("chiffrement : {n} fichier(s) converti(s)"),
                     Ok(_) => {}
