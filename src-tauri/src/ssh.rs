@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 type R<T> = Result<T, String>;
@@ -67,9 +67,59 @@ impl Output {
     }
 }
 
+/// Taille maximale conservée pour chacun des flux (stdout, stderr) d'une commande : au-delà,
+/// la sortie est lue jusqu'au bout (le programme n'est pas bloqué) mais ignorée. Évite qu'un
+/// `git diff` énorme ou une commande qui s'emballe épuise la mémoire de l'application.
+/// Supérieure à `workspace::MAX_READ_BYTES` : la lecture d'un fichier distant n'est jamais tronquée.
+pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+
+/// Lit `r` jusqu'à la fin en ne gardant que `MAX_STREAM_BYTES` octets dans `buf`.
+/// Renvoie `true` si la sortie a été tronquée.
+pub async fn read_capped<Rd: AsyncRead + Unpin>(mut r: Rd, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut cut = false;
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = MAX_STREAM_BYTES.saturating_sub(buf.len());
+                cut |= n > room;
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+    cut
+}
+
+/// Signale dans `stderr` les flux tronqués par `read_capped`.
+pub fn note_truncation(stderr: &mut String, stdout_cut: bool, stderr_cut: bool) {
+    for (cut, what) in [(stdout_cut, "sortie standard"), (stderr_cut, "sortie d'erreur")] {
+        if cut {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!("[… {what} tronquée au-delà de {} Mo]", MAX_STREAM_BYTES / (1024 * 1024)));
+        }
+    }
+}
+
 /// Citation shell POSIX : 'it'\''s'.
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Commande donnée à ssh pour exécuter `script` avec `sh`. sshd la fait interpréter par le
+/// shell de connexion de l'utilisateur, qui n'est pas toujours POSIX : entre apostrophes, fish
+/// interprète `\'` et `\\` (un nom de fichier contenant `\'` sortait de la citation et exécutait
+/// une commande, sans passer par `md_guard`), csh et tcsh refusent les retours à la ligne et
+/// exécutaient le script ligne à ligne. Le script voyage donc en base64 : la commande ne
+/// contient que des caractères neutres pour tous ces shells.
+fn remote_command(script: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script);
+    format!(
+        "exec sh -c 'b={b64}; for d in \"base64 -d\" \"base64 -D\" \"openssl base64 -d -A\"; do s=$(printf %s \"$b\" | $d 2>/dev/null) && break; done || exit 126; eval \"$s\"'"
+    )
 }
 
 fn exe(name: &str) -> PathBuf {
@@ -122,15 +172,22 @@ fn expand_home(p: &str) -> PathBuf {
 /// Dossier court pour les sockets ControlMaster (limite de ~104 caractères sous macOS).
 #[cfg(unix)]
 fn control_dir() -> Option<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let uid = unsafe { libc::getuid() };
-    let dir = PathBuf::from(format!("/tmp/md-ssh-{uid}"));
-    if !dir.exists() {
+    private_dir(PathBuf::from(format!("/tmp/md-ssh-{uid}")), uid)
+}
+
+/// `dir` (créé au besoin), s'il s'agit d'un vrai dossier à nous, fermé aux autres.
+#[cfg(unix)]
+fn private_dir(dir: PathBuf, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if std::fs::symlink_metadata(&dir).is_err() {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
     }
-    // On refuse un dossier qui ne nous appartient pas ou ouvert à d'autres.
-    let meta = std::fs::metadata(&dir).ok()?;
-    (meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(dir)
+    // On refuse un dossier qui ne nous appartient pas ou ouvert à d'autres, et un lien
+    // symbolique : posé dans /tmp par un autre compte vers l'un de nos dossiers, il passerait le
+    // contrôle puis serait redirigé vers un dossier à lui (sockets ControlMaster détournées).
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    (meta.file_type().is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(dir)
 }
 
 fn common_args(h: &SshHost) -> Vec<String> {
@@ -256,6 +313,10 @@ const PID_MARKER: &str = "__MDPID__";
 /// Si `cancel` se déclenche (ou au délai), le groupe de processus distant est tué.
 pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Duration, cancel: Option<Arc<Notify>>) -> R<Output> {
     validate(h)?;
+    // `sh` supprimerait le NUL du script décodé : « .\0. » deviendrait « .. » après le contrôle lexical.
+    if script.contains('\0') {
+        return Err("Caractère NUL interdit dans une commande ou un chemin distant".into());
+    }
     if h.uses_password() {
         remember_hostname(h).await;
     }
@@ -263,7 +324,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
     let timeout = if h.uses_password() && !ensure_master(h).await? { timeout + AUTH_TIMEOUT } else { timeout };
     // $$ est le PID du shell qui exécute le script, chef de session côté sshd :
     // il sert à tuer toute la commande en cas d'annulation.
-    let remote = format!("exec sh -c {}", quote(&format!("echo {PID_MARKER}$$ >&2\n{script}")));
+    let remote = remote_command(&format!("echo {PID_MARKER}$$ >&2\n{script}"));
     let mut cmd = base_command(h, &[]);
     cmd.arg("--").arg(&h.host).arg(remote);
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -278,27 +339,35 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
             let _ = si.shutdown().await;
         });
     }
-    let mut out = child.stdout.take().unwrap();
+    let out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let err_task = {
         let buf = err_buf.clone();
         tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
+            let mut cut = false;
             while let Ok(n) = err.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
-                buf.lock().unwrap().extend_from_slice(&chunk[..n]);
+                // Au-delà de la limite, on continue de lire (ssh ne doit pas bloquer) sans garder.
+                cut |= {
+                    let mut b = buf.lock().unwrap();
+                    let room = MAX_STREAM_BYTES.saturating_sub(b.len());
+                    b.extend_from_slice(&chunk[..n.min(room)]);
+                    n > room
+                };
             }
+            cut
         })
     };
     let run = async {
         let mut o = Vec::new();
-        let _ = out.read_to_end(&mut o).await;
+        let out_cut = read_capped(out, &mut o).await;
         let status = child.wait().await;
-        let _ = err_task.await;
-        (o, status)
+        let err_cut = err_task.await.unwrap_or(false);
+        (o, out_cut, err_cut, status)
     };
     let cancelled = async {
         match &cancel {
@@ -321,7 +390,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
                 "kill -TERM -{pid} 2>/dev/null || exit 0; for i in 1 2 3 4 5; do kill -0 -{pid} 2>/dev/null || exit 0; sleep 1; done; kill -KILL -{pid} 2>/dev/null; true"
             );
             let mut k = base_command(&host, &[]);
-            k.arg("--").arg(&host.host).arg(format!("exec sh -c {}", quote(&script)));
+            k.arg("--").arg(&host.host).arg(remote_command(&script));
             k.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             if let Ok(mut c) = k.spawn() {
                 let _ = tokio::time::timeout(Duration::from_secs(30), c.wait()).await;
@@ -329,7 +398,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
         }
     };
 
-    let (stdout, status) = tokio::select! {
+    let (stdout, out_cut, err_cut, status) = tokio::select! {
         r = run => r,
         _ = tokio::time::sleep(timeout) => {
             kill_remote(remote_pid()).await;
@@ -343,7 +412,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
     let status = status.map_err(|e| e.to_string())?;
     let raw_err = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
     let marker_seen = raw_err.contains(PID_MARKER);
-    let stderr: String = raw_err
+    let mut stderr: String = raw_err
         .lines()
         .filter(|l| !l.trim().starts_with(PID_MARKER))
         .collect::<Vec<_>>()
@@ -352,6 +421,7 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
     if status.code() == Some(255) && !marker_seen {
         return Err(connection_error(&stderr, h.uses_password()).unwrap_or_else(|| format!("Échec de la connexion SSH : {}", stderr.trim())));
     }
+    note_truncation(&mut stderr, out_cut, err_cut);
     Ok(Output { code: status.code(), stdout, stderr })
 }
 
@@ -397,30 +467,66 @@ pub async fn test(h: &SshHost) -> TestResult {
     }
 }
 
-/// Noms d'hôte effectifs déjà résolus (alias de ~/.ssh/config → `HostName`).
-static RESOLVED: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+/// Configuration effective d'un hôte, d'après `ssh -G` (alias de ~/.ssh/config résolus).
+#[derive(Clone)]
+struct Effective {
+    hostname: String,
+    port: u16,
+    /// Utilisateur effectif (`-l`, `user@hôte`, `User` de ~/.ssh/config ou compte local).
+    user: Option<String>,
+    /// `HostKeyAlias` : OpenSSH l'affiche à la place du nom d'hôte dans ses invites.
+    host_key_alias: Option<String>,
+}
+
+/// Configurations effectives déjà résolues, par hôte.
+static RESOLVED: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Effective>>> = std::sync::LazyLock::new(Default::default);
 
 fn host_key(h: &SshHost) -> String {
     format!("{}|{}|{:?}", h.host, h.user.as_deref().unwrap_or(""), h.port)
 }
 
-/// Nom d'hôte effectif connu de cet hôte (après `remember_hostname`).
-pub fn resolved_hostname(h: &SshHost) -> Option<String> {
+fn resolved(h: &SshHost) -> Option<Effective> {
     RESOLVED.lock().unwrap().get(&host_key(h)).cloned()
 }
 
-/// Résout et mémorise le nom d'hôte effectif : les invites d'OpenSSH le mentionnent
-/// (« user@hôte's password: »), ce qui permet de ne répondre qu'au serveur attendu.
+/// Noms (en minuscules) sous lesquels OpenSSH désigne cet hôte dans ses invites
+/// (« user@hôte's password: »), et utilisateur attendu s'il est connu (en minuscules).
+pub fn prompt_identity(h: &SshHost) -> (Vec<String>, Option<String>) {
+    identity(h, resolved(h).as_ref())
+}
+
+fn identity(h: &SshHost, eff: Option<&Effective>) -> (Vec<String>, Option<String>) {
+    let (given_user, given_host) = match h.host.rsplit_once('@') {
+        Some((u, host)) => (Some(u.to_string()), host.to_string()),
+        None => (None, h.host.clone()),
+    };
+    let mut hosts = vec![given_host];
+    let mut user = h.user.clone().filter(|u| !u.is_empty()).or(given_user);
+    if let Some(e) = eff {
+        hosts.push(e.hostname.clone());
+        hosts.extend(e.host_key_alias.clone());
+        // `ssh -G` donne l'utilisateur réellement employé par ssh : il fait foi.
+        user = e.user.clone().or(user);
+    }
+    let mut hosts: Vec<String> = hosts.into_iter().filter(|n| !n.is_empty()).map(|n| n.to_lowercase()).collect();
+    hosts.sort();
+    hosts.dedup();
+    (hosts, user.filter(|u| !u.is_empty()).map(|u| u.to_lowercase()))
+}
+
+/// Résout et mémorise la configuration effective : les invites d'OpenSSH mentionnent
+/// l'utilisateur et le nom d'hôte (« user@hôte's password: »), ce qui permet de ne répondre
+/// qu'au serveur attendu.
 async fn remember_hostname(h: &SshHost) {
-    if resolved_hostname(h).is_none() {
-        if let Ok((hostname, _)) = resolve(h).await {
-            RESOLVED.lock().unwrap().insert(host_key(h), hostname);
+    if resolved(h).is_none() {
+        if let Ok(e) = resolve(h).await {
+            RESOLVED.lock().unwrap().insert(host_key(h), e);
         }
     }
 }
 
-/// Nom d'hôte et port effectifs (résolution de ~/.ssh/config via `ssh -G`).
-async fn resolve(h: &SshHost) -> R<(String, u16)> {
+/// Nom d'hôte, port et utilisateur effectifs (résolution de ~/.ssh/config via `ssh -G`).
+async fn resolve(h: &SshHost) -> R<Effective> {
     let mut cmd = tokio::process::Command::new(exe("ssh"));
     cmd.arg("-G").args(common_args(h)).arg("--").arg(&h.host);
     #[cfg(windows)]
@@ -428,14 +534,17 @@ async fn resolve(h: &SshHost) -> R<(String, u16)> {
     let out = cmd.output().await.map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
     let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
-    let hostname = get("hostname ").unwrap_or_else(|| h.host.clone());
-    let port = get("port ").and_then(|p| p.parse().ok()).unwrap_or(22);
-    Ok((hostname, port))
+    Ok(Effective {
+        hostname: get("hostname ").unwrap_or_else(|| h.host.clone()),
+        port: get("port ").and_then(|p| p.parse().ok()).unwrap_or(22),
+        user: get("user ").filter(|u| !u.is_empty()),
+        host_key_alias: get("hostkeyalias ").filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("none")),
+    })
 }
 
 /// Clés publiques de l'hôte (format known_hosts) et leurs empreintes SHA256.
 async fn scan(h: &SshHost) -> R<(Vec<String>, Vec<String>)> {
-    let (hostname, port) = resolve(h).await?;
+    let Effective { hostname, port, .. } = resolve(h).await?;
     let mut ks = tokio::process::Command::new(exe("ssh-keyscan"));
     ks.args(["-T", "10", "-p", &port.to_string(), "--", &hostname]);
     #[cfg(windows)]
@@ -538,6 +647,43 @@ mod tests {
         assert_eq!(quote("a b; rm -rf /"), "'a b; rm -rf /'");
     }
 
+    /// La commande distante ne dépend pas du shell de connexion : fish lisait `\'` entre
+    /// apostrophes comme une apostrophe échappée (injection), tcsh refusait les retours à la ligne.
+    #[test]
+    fn remote_command_is_login_shell_neutral() {
+        let script = [r#"printf '%s|' "x\\'; touch PWN #" 'it'\''s'"#, r#"echo "$((1+1))" !! `echo ok`"#].join("\n");
+        let cmd = remote_command(&script);
+        assert!(!cmd.contains(['\\', '\n', '\r', '!', '`']), "{cmd}");
+        assert_eq!(cmd.matches('\'').count(), 2, "{cmd}");
+        #[cfg(unix)]
+        {
+            // Comme sshd : le shell de connexion (ici sh) reçoit la commande avec -c.
+            let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "x\\'; touch PWN #|it's|2 !! ok\n");
+            assert!(out.status.success());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_dir_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("md-ctl-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let real = base.join("reel");
+        assert_eq!(private_dir(real.clone(), uid), Some(real.clone()));
+        // Lien vers un dossier à nous, fermé aux autres : refusé quand même.
+        let link = base.join("lien");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(private_dir(link, uid), None);
+        let open = base.join("ouvert");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(private_dir(open, uid), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn hosts_cannot_inject_options() {
         let mut h = SshHost { host: "-oProxyCommand=evil".into(), ..Default::default() };
@@ -548,6 +694,33 @@ mod tests {
         assert!(validate(&h).is_ok());
         h.user = Some("-x".into());
         assert!(validate(&h).is_err());
+    }
+
+    #[test]
+    fn prompt_identity_uses_effective_config() {
+        let h = SshHost { host: "admin@Srv".into(), ..Default::default() };
+        assert_eq!(identity(&h, None), (vec!["srv".to_string()], Some("admin".to_string())));
+        let h = SshHost { host: "prod".into(), user: Some("Deploy".into()), ..Default::default() };
+        assert_eq!(identity(&h, None), (vec!["prod".to_string()], Some("deploy".to_string())));
+        let e = Effective { hostname: "10.0.0.5".into(), port: 22, user: Some("root".into()), host_key_alias: Some("prod-key".into()) };
+        let (hosts, user) = identity(&h, Some(&e));
+        assert_eq!(hosts, ["10.0.0.5", "prod", "prod-key"]);
+        assert_eq!(user.as_deref(), Some("root"));
+    }
+
+    #[tokio::test]
+    async fn capped_reads_drain_everything() {
+        let data = vec![7u8; MAX_STREAM_BYTES + 10];
+        let mut buf = Vec::new();
+        assert!(read_capped(&data[..], &mut buf).await);
+        assert_eq!(buf.len(), MAX_STREAM_BYTES);
+        let mut small = Vec::new();
+        assert!(!read_capped(&b"abc"[..], &mut small).await);
+        assert_eq!(small, b"abc");
+        let mut err = String::from("oups");
+        note_truncation(&mut err, true, false);
+        assert!(err.starts_with("oups\n[… sortie standard tronquée"), "{err}");
+        assert!(!err.contains("sortie d'erreur"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Dossier de projet de l'agent : local, ou distant via SSH.
 //! Les mêmes outils (lecture, recherche, édition, commandes, git) s'appliquent aux deux.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,48 @@ const SKIP_DIRS: [&str; 7] = [".git", "node_modules", "target", ".venv", "__pyca
 pub const INSTRUCTION_FILES: [&str; 3] = ["AGENTS.md", "VENICE.md", "CLAUDE.md"];
 const MAX_INSTRUCTION_BYTES: usize = 32 * 1024;
 const SEP: &str = "\u{1}__MDFILE__";
+
+/// Code de sortie des scripts distants qui refusent un chemin hors du dossier de projet.
+const GUARD_EXIT: i32 = 45;
+
+/// Fonctions shell (POSIX) du confinement distant, précédées de `MD_ROOT=<racine>` :
+/// - `md_real CHEMIN` : chemin réel dans `md_v`, liens symboliques résolus, composants absents
+///   compris (`realpath -m` de GNU, sinon `readlink -f` sur le premier ancêtre existant) ;
+/// - `md_guard CHEMIN` : quitte (code 45) si la cible réelle sort de la racine réelle.
+///
+/// Le contrôle lexical de `remote_path` ne suffit pas : `cfg -> /etc/shadow` dans le dépôt
+/// serait suivi par `cat` ou `cat >`.
+///
+/// `$(…)` retire les retours à la ligne finaux : sans le témoin `.`, un lien vers le voisin
+/// « <racine>\n » passerait pour la racine elle-même. `md_real` renvoie donc son résultat dans
+/// `md_v` plutôt que sur sa sortie.
+///
+/// Le témoin ne suffit pas partout : le `readlink -f` de BSD/macOS n'ajoute pas de retour à la
+/// ligne quand le chemin résolu en finit déjà par un, si bien que « X » et « X\n » y donnent la
+/// même sortie. Le chemin obtenu doit donc désigner le même fichier que le chemin résolu
+/// (`-ef`, même périphérique et même inode) ; sinon, refus. Un `test` sans `-ef` refuse aussi.
+const SH_GUARD: &str = r#"md_real() {
+  case "$1" in /*) ;; *) return 1;; esac
+  if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; [ ! -e "$1" ] || [ "$md_v" -ef "$1" ]; return; fi
+  md_p=$1 md_t=
+  while [ ! -e "$md_p" ] && [ ! -L "$md_p" ]; do
+    md_t=/${md_p##*/}$md_t
+    md_p=${md_p%/*}
+    [ -n "$md_p" ] || md_p=/
+  done
+  md_v=$(readlink -f -- "$md_p" 2>/dev/null && echo .) || md_v=$(realpath -- "$md_p" 2>/dev/null && echo .) || return 1
+  [ "$md_v" != . ] || return 1
+  md_v=${md_v%?.}
+  [ ! -e "$md_p" ] || [ "$md_v" -ef "$md_p" ] || return 1
+  md_v=${md_v%/}$md_t
+  [ -n "$md_v" ] || md_v=/
+}
+md_guard() {
+  md_real "$MD_ROOT" && md_R=$md_v && md_real "$1" && md_x=$md_v || { echo 'Accès refusé : chemin impossible à vérifier sur le serveur (realpath ou readlink -f requis)' >&2; exit 45; }
+  md_R=${md_R%/}
+  case "$md_x" in "$md_R"|"$md_R"/*) ;; *) echo 'Accès refusé : le chemin sort du dossier de projet (lien symbolique)' >&2; exit 45;; esac
+}
+"#;
 
 #[derive(serde::Serialize, Clone, Debug)]
 pub struct InstructionFile {
@@ -84,9 +127,20 @@ pub fn remote_path(root: &str, rel: &str) -> R<String> {
     }
 }
 
+/// Opérande relatif à la racine pour find, grep ou rg : toujours `.` ou `./…`. Un nom donné par
+/// le modèle ne doit jamais commencer par `-`, `(` ou `!`, que ces commandes prendraient pour une
+/// option ou une expression (`find -delete` supprimerait tout le projet).
 fn rel_of(root: &str, abs: &str) -> String {
     let r = root.trim_end_matches('/');
-    abs.strip_prefix(r).map(|s| s.trim_start_matches('/')).filter(|s| !s.is_empty()).unwrap_or(".").to_string()
+    match abs.strip_prefix(r).map(|s| s.trim_start_matches('/')).filter(|s| !s.is_empty()) {
+        Some(rel) => format!("./{rel}"),
+        None => ".".into(),
+    }
+}
+
+/// Erreur claire pour un script distant arrêté par `md_guard`.
+fn guard_refusal(rel: &str, o: &ssh::Output) -> Option<String> {
+    (o.code == Some(GUARD_EXIT)).then(|| format!("{rel} : {}", o.stderr.trim()))
 }
 
 /// Dossier de projet autorisé correspondant à `ws` (chemin local ou `ssh:<hôte>:<chemin>`).
@@ -125,6 +179,16 @@ impl Target {
             Target::Remote { root, .. } => remote_path(root, rel),
             Target::Local(_) => Err("chemin local".into()),
         }
+    }
+
+    /// Racine distante normalisée.
+    fn rroot(&self) -> R<String> {
+        self.rpath(".")
+    }
+
+    /// Début des scripts distants qui touchent aux fichiers : `MD_ROOT` et `md_real`/`md_guard`.
+    fn guard_prelude(&self) -> R<String> {
+        Ok(format!("MD_ROOT={}\n{SH_GUARD}", quote(&self.rroot()?)))
     }
 
     /// `path` est-il dans le dossier de projet ?
@@ -172,13 +236,17 @@ impl Target {
     /// Contenu d'un fichier distant (None s'il n'existe pas).
     async fn cat(&self, rel: &str) -> R<Option<Vec<u8>>> {
         let p = quote(&self.rpath(rel)?);
+        // Cible réelle vérifiée d'abord (liens symboliques), dans le même aller-retour SSH.
         let script = format!(
-            "if [ ! -e {p} ]; then exit 44; fi\nif [ -d {p} ]; then echo 'est un dossier, utilisez list_files' >&2; exit 2; fi\n\
+            "{prelude}md_guard {p}\nif [ ! -e {p} ]; then exit 44; fi\nif [ -d {p} ]; then echo 'est un dossier, utilisez list_files' >&2; exit 2; fi\n\
              s=$(wc -c < {p}) || exit 1\nif [ \"$s\" -gt {max} ]; then echo \"trop volumineux ($s octets)\" >&2; exit 3; fi\ncat -- {p}",
+            prelude = self.guard_prelude()?,
             max = workspace::MAX_READ_BYTES
         );
         let o = self.sh(&script, None).await?;
         match o.code {
+            // Fichier qui a grossi entre `wc` et `cat` : jamais de contenu partiel (il serait réécrit tronqué).
+            Some(0) if o.stdout.len() as u64 > workspace::MAX_READ_BYTES => Err(format!("{rel} : trop volumineux")),
             Some(0) => Ok(Some(o.stdout)),
             Some(44) => Ok(None),
             _ => Err(format!("{rel} : {}", o.stderr.trim())),
@@ -187,7 +255,7 @@ impl Target {
 
     async fn write_remote(&self, rel: &str, content: &str) -> R<()> {
         let p = quote(&self.rpath(rel)?);
-        let script = format!("mkdir -p -- \"$(dirname -- {p})\" && cat > {p}");
+        let script = format!("{prelude}md_guard {p}\nmkdir -p -- \"$(dirname -- {p})\" && cat > {p}", prelude = self.guard_prelude()?);
         let o = self.sh(&script, Some(content.as_bytes().to_vec())).await?;
         if o.code == Some(0) {
             Ok(())
@@ -199,19 +267,33 @@ impl Target {
     /// Fichiers de consignes à la racine du projet (AGENTS.md…), lus automatiquement par l'agent.
     pub async fn instruction_files(&self) -> R<Vec<InstructionFile>> {
         let raw: Vec<(String, Vec<u8>)> = match self {
+            // Un lien symbolique vers l'extérieur du projet (AGENTS.md -> ~/.aws/credentials) est
+            // ignoré : son contenu partirait vers l'API avec les consignes. Lecture bornée.
             Target::Local(root) => INSTRUCTION_FILES
                 .iter()
                 .filter_map(|name| {
-                    let p = root.join(name);
-                    p.is_file().then(|| std::fs::read(&p).ok().map(|b| (name.to_string(), b))).flatten()
+                    let p = workspace::resolve(root, name).ok()?;
+                    if !p.is_file() {
+                        return None;
+                    }
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&p).ok()?.take(MAX_INSTRUCTION_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+                    Some((name.to_string(), bytes))
                 })
                 .collect(),
             Target::Remote { .. } => {
-                // Un seul aller-retour SSH pour tous les fichiers.
+                // Un seul aller-retour SSH pour tous les fichiers ; ceux dont la cible réelle sort
+                // du dossier de projet (lien symbolique) sont ignorés.
                 let names = INSTRUCTION_FILES.iter().map(|n| quote(n)).collect::<Vec<_>>().join(" ");
                 let script = format!(
-                    "cd -- {} || exit 1\nfor f in {names}; do if [ -f \"$f\" ]; then printf '\\001__MDFILE__%s\\n' \"$f\"; head -c {max} -- \"$f\"; fi; done",
-                    self.root_q(),
+                    "{prelude}cd -- {root} || exit 1\nmd_real \"$MD_ROOT\" || exit 0\nmd_R=${{md_v%/}}\n\
+                     for f in {names}; do\n\
+                     md_real \"$md_R/$f\" || continue\nmd_x=$md_v\n\
+                     case \"$md_x\" in \"$md_R\"/*) ;; *) continue;; esac\n\
+                     if [ -f \"$md_x\" ]; then printf '\\001__MDFILE__%s\\n' \"$f\"; head -c {max} -- \"$md_x\"; fi\n\
+                     done",
+                    prelude = self.guard_prelude()?,
+                    root = self.root_q(),
                     max = MAX_INSTRUCTION_BYTES + 1
                 );
                 let o = self.sh(&script, None).await?;
@@ -236,20 +318,26 @@ impl Target {
     }
 
     pub async fn list_files(&self, rel: &str, depth: usize) -> R<String> {
-        let root = match self {
-            Target::Local(r) => return workspace::list_files(r, rel, depth),
-            Target::Remote { root, .. } => root.clone(),
-        };
+        if let Target::Local(r) = self {
+            return workspace::list_files(r, rel, depth);
+        }
+        let root = self.rroot()?;
         let abs = self.rpath(if rel.trim().is_empty() { "." } else { rel })?;
         let prune = SKIP_DIRS.iter().map(|d| format!("-name {}", quote(d))).collect::<Vec<_>>().join(" -o ");
         let script = format!(
-            "cd -- {} || exit 1\nfind {} -mindepth 1 -maxdepth {} \\( {prune} \\) -prune -o -type d -exec printf '%s/\\n' {{}} + -o -print 2>/dev/null | head -n {}",
-            self.root_q(),
-            quote(&rel_of(&root, &abs)),
-            depth.clamp(1, 6),
-            workspace::MAX_LIST_ENTRIES + 1
+            "{prelude}md_guard {abs_q}\ncd -- {root_q} || exit 1\n\
+             find {start} -mindepth 1 -maxdepth {depth} \\( {prune} \\) -prune -o -type d -exec printf '%s/\\n' {{}} + -o -print 2>/dev/null | head -n {max}",
+            prelude = self.guard_prelude()?,
+            abs_q = quote(&abs),
+            root_q = self.root_q(),
+            start = quote(&rel_of(&root, &abs)),
+            depth = depth.clamp(1, 6),
+            max = workspace::MAX_LIST_ENTRIES + 1
         );
         let o = self.sh(&script, None).await?;
+        if let Some(e) = guard_refusal(rel, &o) {
+            return Err(e);
+        }
         let text = o.stdout_text();
         let mut entries: Vec<String> = text.lines().map(|l| l.trim_start_matches("./").to_string()).filter(|l| !l.is_empty()).collect();
         entries.sort();
@@ -276,16 +364,15 @@ impl Target {
     }
 
     pub async fn search(&self, pattern: &str, rel: &str, glob: Option<&str>) -> R<String> {
-        let root = match self {
-            Target::Local(r) => {
-                let (r, p, rel, g) = (r.clone(), pattern.to_owned(), rel.to_owned(), glob.map(str::to_owned));
-                return tokio::task::spawn_blocking(move || workspace::search(&r, &p, &rel, g.as_deref()))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            Target::Remote { root, .. } => root.clone(),
-        };
-        let path = quote(&rel_of(&root, &self.rpath(if rel.trim().is_empty() { "." } else { rel })?));
+        if let Target::Local(r) = self {
+            let (r, p, rel, g) = (r.clone(), pattern.to_owned(), rel.to_owned(), glob.map(str::to_owned));
+            return tokio::task::spawn_blocking(move || workspace::search(&r, &p, &rel, g.as_deref()))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let root = self.rroot()?;
+        let abs = self.rpath(if rel.trim().is_empty() { "." } else { rel })?;
+        let path = quote(&rel_of(&root, &abs));
         let pat = quote(pattern);
         let max = workspace::MAX_SEARCH_MATCHES;
         let rg_glob = glob.filter(|g| !g.trim().is_empty()).map(|g| format!("-g {}", quote(g))).unwrap_or_default();
@@ -293,11 +380,17 @@ impl Target {
         let excludes = SKIP_DIRS.iter().map(|d| format!("--exclude-dir={}", quote(d))).collect::<Vec<_>>().join(" ");
         // ripgrep si disponible (respecte .gitignore), sinon grep -E.
         let script = format!(
-            "cd -- {} || exit 1\nif command -v rg >/dev/null 2>&1; then rg -n --no-heading --color never {rg_glob} -e {pat} -- {path} | head -n {max}; \
+            "{prelude}md_guard {abs_q}\ncd -- {root_q} || exit 1\n\
+             if command -v rg >/dev/null 2>&1; then rg -n --no-heading --color never {rg_glob} -e {pat} -- {path} | head -n {max}; \
              else grep -rnIE {excludes} {grep_glob} -e {pat} -- {path} | head -n {max}; fi",
-            self.root_q()
+            prelude = self.guard_prelude()?,
+            abs_q = quote(&abs),
+            root_q = self.root_q()
         );
         let o = self.sh(&script, None).await?;
+        if let Some(e) = guard_refusal(rel, &o) {
+            return Err(e);
+        }
         let lines: Vec<String> = o
             .stdout_text()
             .lines()
@@ -402,14 +495,27 @@ impl Target {
                 let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer {program} : {e}"))?;
                 if let Some(data) = stdin {
                     let mut si = child.stdin.take().unwrap();
-                    si.write_all(&data).await.map_err(|e| e.to_string())?;
-                    drop(si);
+                    // Écrit pendant la lecture des sorties : un programme qui répond avant d'avoir
+                    // tout lu ne bloque pas.
+                    tokio::spawn(async move {
+                        let _ = si.write_all(&data).await;
+                        let _ = si.shutdown().await;
+                    });
                 }
-                let out = tokio::time::timeout(timeout, child.wait_with_output())
+                let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+                // Sorties bornées (`git diff` énorme, commande qui s'emballe) : la mémoire est préservée.
+                let run = async {
+                    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+                    let (out_cut, err_cut) = tokio::join!(ssh::read_capped(out, &mut out_buf), ssh::read_capped(err, &mut err_buf));
+                    (out_buf, err_buf, out_cut, err_cut, child.wait().await)
+                };
+                let (stdout, err_buf, out_cut, err_cut, status) = tokio::time::timeout(timeout, run)
                     .await
-                    .map_err(|_| format!("{program} : délai dépassé ({} s)", timeout.as_secs()))?
-                    .map_err(|e| e.to_string())?;
-                Ok(ssh::Output { code: out.status.code(), stdout: out.stdout, stderr: String::from_utf8_lossy(&out.stderr).into_owned() })
+                    .map_err(|_| format!("{program} : délai dépassé ({} s)", timeout.as_secs()))?;
+                let status = status.map_err(|e| e.to_string())?;
+                let mut stderr = String::from_utf8_lossy(&err_buf).into_owned();
+                ssh::note_truncation(&mut stderr, out_cut, err_cut);
+                Ok(ssh::Output { code: status.code(), stdout, stderr })
             }
             Target::Remote { host, .. } => {
                 let env_s: String = env.iter().map(|(k, v)| format!("{k}={} ", quote(v))).collect();
@@ -476,6 +582,74 @@ mod tests {
         // CLAUDE.md identique à AGENTS.md : ignoré.
         assert_eq!(names, ["AGENTS.md", "VENICE.md"]);
         assert!(files[1].truncated && files[1].content.ends_with("[… tronqué]"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remote_operands_never_look_like_options() {
+        // `list_files {"path":"-delete"}` ne doit jamais devenir `find -delete`.
+        assert_eq!(rel_of("/srv/app", "/srv/app"), ".");
+        assert_eq!(rel_of("/srv/app", "/srv/app/-delete"), "./-delete");
+        assert_eq!(rel_of("/srv/app", "/srv/app/!"), "./!");
+        assert_eq!(rel_of("/srv/app", "/srv/app/src/lib"), "./src/lib");
+        assert_eq!(rel_of("/", "/etc"), "./etc");
+        assert_eq!(rel_of("/", "/"), ".");
+        assert!(SH_GUARD.contains(&format!("exit {GUARD_EXIT};")));
+        // La lecture d'un fichier distant passe par stdout : elle ne doit jamais être tronquée.
+        assert!(std::hint::black_box(workspace::MAX_READ_BYTES) < ssh::MAX_STREAM_BYTES as u64);
+    }
+
+    /// Le confinement distant suit les liens symboliques (testé avec le `sh` local).
+    #[cfg(unix)]
+    #[test]
+    fn shell_guard_follows_symlinks() {
+        let dir = std::env::temp_dir().join(format!("md-guard-{}", uuid::Uuid::new_v4().simple()));
+        let root = dir.join("projet");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(dir.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), root.join("cfg")).unwrap();
+        std::os::unix::fs::symlink(&dir, root.join("haut")).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("lien-src")).unwrap();
+        // Voisin « projet\n » : `$(…)` retirait le retour à la ligne, la cible passait pour la racine.
+        let voisin = dir.join("projet\n");
+        std::fs::write(&voisin, "secret").unwrap();
+        std::os::unix::fs::symlink(&voisin, root.join("nl")).unwrap();
+        let root_s = root.display().to_string();
+        // Sans `realpath -m` (BusyBox, macOS) : repli sur `readlink -f`.
+        // `readlink -f` de BSD/macOS (simulé ici) : pas de retour à la ligne ajouté quand le
+        // chemin résolu en finit déjà par un ; « X » et « X\n » donnent alors la même sortie.
+        let bsd_readlink = "realpath() { return 1; }\nreadlink() { md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
+                            case \"$md_b\" in *'\n') printf '%s' \"$md_b\";; *) printf '%s\\n' \"$md_b\";; esac; }\n";
+        for prefix in ["", "realpath() { return 1; }\n", bsd_readlink] {
+            let guard = |p: &str| {
+                let script = format!("{prefix}MD_ROOT={}\n{SH_GUARD}md_guard {}", quote(&root_s), quote(&format!("{root_s}/{p}")));
+                std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.code()
+            };
+            assert_eq!(guard(""), Some(0));
+            assert_eq!(guard("src/main.rs"), Some(0));
+            assert_eq!(guard("nouveau/dossier/x.rs"), Some(0));
+            assert_eq!(guard("lien-src/a.rs"), Some(0));
+            assert_eq!(guard("cfg"), Some(GUARD_EXIT));
+            assert_eq!(guard("haut/secret"), Some(GUARD_EXIT));
+            assert_eq!(guard("haut/nouveau"), Some(GUARD_EXIT));
+            assert_eq!(guard("nl"), Some(GUARD_EXIT), "{prefix}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn instruction_symlinks_outside_project_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("md-instr-link-{}", uuid::Uuid::new_v4().simple()));
+        let root = dir.join("projet");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.join("credentials"), "aws_secret_access_key = x").unwrap();
+        std::os::unix::fs::symlink(dir.join("credentials"), root.join("AGENTS.md")).unwrap();
+        std::fs::write(root.join("regles.md"), "Règle interne").unwrap();
+        std::os::unix::fs::symlink(root.join("regles.md"), root.join("CLAUDE.md")).unwrap();
+        let files = Target::Local(root.clone()).instruction_files().await.unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["CLAUDE.md"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -573,5 +747,234 @@ mod ssh_integration {
         assert_eq!(crate::git::log(&t, 5).await.unwrap().len(), 1);
 
         ssh::exec(&h, &format!("rm -rf {}", quote(&root)), None, Duration::from_secs(20), None).await.unwrap();
+    }
+}
+
+/// Tests adverses du confinement distant contre un vrai sshd (authentification par clé).
+/// Ignorés par défaut (sshd requis) : `cargo test remote_adversarial -- --ignored`, avec
+/// QA_SSH_PORT (2225), QA_SSH_KEY (/root/qa-remote/id_ed25519) et QA_SSH_USERS (`mdqa`,
+/// liste séparée par des virgules : comptes dont le shell de connexion est sh, fish, tcsh…).
+#[cfg(test)]
+mod remote_adversarial {
+    use super::*;
+
+    fn hosts() -> Vec<SshHost> {
+        let users = std::env::var("QA_SSH_USERS").unwrap_or_else(|_| "mdqa".into());
+        users
+            .split(',')
+            .filter(|u| !u.trim().is_empty())
+            .map(|u| SshHost {
+                id: format!("qa-{u}"),
+                label: u.into(),
+                host: std::env::var("QA_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+                port: Some(std::env::var("QA_SSH_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(2225)),
+                user: Some(u.trim().into()),
+                identity_file: Some(std::env::var("QA_SSH_KEY").unwrap_or_else(|_| "/root/qa-remote/id_ed25519".into())),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    async fn sh(h: &SshHost, script: &str) -> ssh::Output {
+        let o = ssh::exec(h, script, None, Duration::from_secs(60), None).await.unwrap();
+        assert_eq!(o.code, Some(0), "{script}\n{}", o.stderr);
+        o
+    }
+
+    /// `/tmp/md-qa-…/proj` (racine du projet) et `/tmp/md-qa-…/outside/secret.txt`.
+    async fn fixture(h: &SshHost) -> (String, Target) {
+        let base = format!("/tmp/md-qa-{}", uuid::Uuid::new_v4().simple());
+        let b = quote(&base);
+        sh(h, &format!("set -e\nmkdir -p {b}/proj/src {b}/outside\nprintf 'SECRET-OUTSIDE\\n' > {b}/outside/secret.txt\nprintf 'inside\\n' > {b}/proj/src/a.txt")).await;
+        (base.clone(), Target::Remote { host: h.clone(), root: format!("{base}/proj") })
+    }
+
+    async fn cleanup(h: &SshHost, base: &str) {
+        sh(h, &format!("rm -rf {}", quote(base))).await;
+    }
+
+    fn refused<T: std::fmt::Debug>(r: R<T>, what: &str) {
+        let e = r.expect_err(what);
+        assert!(e.contains("Accès refusé"), "{what} : {e}");
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn symlink_escapes_are_refused() {
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            let b = quote(&base);
+            sh(
+                &h,
+                &format!(
+                    "set -e\ncd {b}/proj\nln -s ../outside/secret.txt cfg\nln -s ../outside up\nln -s src inner\nmkdir deep\n\
+                     ln -s ../../outside deep/mid\nln -s ../outside/new.txt dangling\nln -s /etc etc\nln -s ../outside/secret.txt AGENTS.md"
+                ),
+            )
+            .await;
+            for p in ["cfg", "up/secret.txt", "deep/mid/secret.txt", "etc/passwd", "up/../up/secret.txt"] {
+                refused(t.read_file(p, None, None).await, p);
+                refused(t.preview_edit(p, "SECRET", "x", false).await, p);
+                refused(t.edit_file(p, "SECRET", "x", false).await, p);
+                refused(t.write_file(p, "écrasé").await, p);
+            }
+            for p in ["up", "deep/mid", "etc", "up/", "deep/mid/"] {
+                refused(t.list_files(p, 2).await, p);
+                refused(t.search("SECRET", p, None).await, p);
+                refused(t.search("root", p, Some("*")).await, p);
+            }
+            for p in ["dangling", "up/new2.txt", "deep/mid/new3.txt"] {
+                refused(t.write_file(p, "créé dehors").await, p);
+            }
+            // Contrôle lexical : `..` et chemins absolus.
+            for p in ["../outside/secret.txt".to_string(), format!("{base}/outside/secret.txt"), "/etc/passwd".into()] {
+                assert!(t.read_file(&p, None, None).await.is_err(), "{p}");
+                assert!(t.list_files(&p, 1).await.is_err(), "{p}");
+                assert!(t.search("x", &p, None).await.is_err(), "{p}");
+                assert!(t.write_file(&p, "x").await.is_err(), "{p}");
+            }
+            let o = sh(&h, &format!("cat {b}/outside/secret.txt; ls {b}/outside")).await;
+            assert_eq!(o.stdout_text(), "SECRET-OUTSIDE\nsecret.txt\n", "fichier extérieur modifié ou créé");
+            // Liens internes : autorisés ; les liens sortants ne sont jamais suivis par find/grep.
+            assert!(t.read_file("inner/a.txt", None, None).await.unwrap().contains("inside"));
+            let listing = t.list_files(".", 4).await.unwrap();
+            assert!(!listing.contains("secret.txt"), "{listing}");
+            assert!(t.search("SECRET", ".", None).await.unwrap().contains("Aucune correspondance"));
+            assert!(t.search("inside", ".", None).await.unwrap().contains("src/a.txt:1:"));
+            assert!(t.instruction_files().await.unwrap().is_empty());
+            cleanup(&h, &base).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn hostile_names_never_reach_the_shell() {
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            let names = [
+                "a b.txt",
+                "it's.txt",
+                "$(touch PWN1).txt",
+                "`touch PWN2`.txt",
+                "x\ny.txt",
+                "-rf",
+                "--help",
+                "-delete",
+                r"x\'; touch PWN3; #",
+                r"a\\'; touch PWN4; echo '",
+                r"q\'\''; touch PWN5 #",
+                "a\r.txt",
+                r"back\slash\",
+                "!!.txt",
+                "%s%n.txt",
+                "deux\"guillemets\".txt",
+            ];
+            for (i, n) in names.iter().enumerate() {
+                let content = format!("contenu-{i}\n");
+                t.write_file(n, &content).await.unwrap_or_else(|e| panic!("{} : write {n:?} : {e}", h.label));
+                let r = t.read_file(n, None, None).await.unwrap_or_else(|e| panic!("{} : read {n:?} : {e}", h.label));
+                assert!(r.contains(&format!("contenu-{i}")), "{} : {n:?} : {r}", h.label);
+                t.edit_file(n, "contenu", "modifié", false).await.unwrap_or_else(|e| panic!("{} : edit {n:?} : {e}", h.label));
+            }
+            let o = sh(&h, &format!("cd {} && ls -Ab | wc -l; find {} \"$HOME\" -name 'PWN*' 2>/dev/null", quote(&format!("{base}/proj")), quote(&base))).await;
+            let text = o.stdout_text();
+            let mut lines = text.lines();
+            // `src` + les fichiers créés.
+            assert_eq!(lines.next().map(str::trim), Some((names.len() + 1).to_string().as_str()), "{} : {text}", h.label);
+            assert_eq!(lines.next(), None, "{} : commande injectée : {text}", h.label);
+            cleanup(&h, &base).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn find_and_grep_options_are_operands() {
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            for p in ["-delete", "-exec", "--help", "(", "!", "-newer", "-fprintf", "-L", "-r", "--include=*"] {
+                let l = t.list_files(p, 3).await;
+                assert!(l.as_ref().is_ok_and(|l| l == "(dossier vide)"), "{p} : {l:?}");
+                let s = t.search("inside", p, None).await;
+                assert!(s.as_ref().is_ok_and(|s| !s.contains("src/a.txt")), "{p} : {s:?}");
+            }
+            for pat in ["-delete", "--include=*", "-f/etc/passwd", "--pre=sh", "-r", "--files", "-e", "--"] {
+                let s = t.search(pat, ".", None).await.unwrap();
+                assert!(!s.contains("root:") && !s.contains("src/a.txt"), "{pat} : {s}");
+                for g in ["--pre=sh", "-x", "--exclude=*", "!*", "../*"] {
+                    t.search(pat, ".", Some(g)).await.unwrap();
+                }
+            }
+            assert!(t.search("inside", ".", Some("--exclude=*")).await.unwrap().contains("Aucune correspondance"));
+            assert!(t.read_file("src/a.txt", None, None).await.unwrap().contains("inside"), "{} : projet modifié", h.label);
+            cleanup(&h, &base).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn outputs_are_bounded() {
+        let shell = crate::shell::detect("auto");
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            let root = quote(&format!("{base}/proj"));
+            // Fichier énorme, ligne unique très longue.
+            sh(&h, &format!("head -c 6291456 /dev/zero | tr '\\0' a > {root}/big.txt\n{{ head -c 3000000 /dev/zero | tr '\\0' b; echo needle; }} > {root}/long.txt")).await;
+            let e = t.read_file("big.txt", None, None).await.unwrap_err();
+            assert!(e.contains("trop volumineux"), "{e}");
+            let s = t.search("needle", ".", None).await.unwrap();
+            assert!(s.contains("long.txt:1:") && s.chars().count() < 1000, "{}", s.len());
+            // Sortie énorme : stdout et stderr plafonnés, sortie pour le modèle tronquée.
+            let o = ssh::exec(&h, "head -c 20000000 /dev/zero; head -c 20000000 /dev/zero >&2", None, Duration::from_secs(120), None).await.unwrap();
+            assert_eq!(o.stdout.len(), ssh::MAX_STREAM_BYTES);
+            assert!(o.stderr.len() <= ssh::MAX_STREAM_BYTES + 200 && o.stderr.contains("tronquée"));
+            let out = t.run_command(&shell, "head -c 50000000 /dev/zero | tr '\\0' a", 120, Arc::new(Notify::new())).await.unwrap();
+            assert!(out.chars().count() < 40_000, "{}", out.len());
+            // Sortie sans fin (stdout puis stderr) : arrêtée au délai, processus distant tué.
+            for cmd in ["yes md-qa-endless", "yes md-qa-endless >&2"] {
+                let start = std::time::Instant::now();
+                let e = t.run_command(&shell, cmd, 5, Arc::new(Notify::new())).await.unwrap_err();
+                assert!(e.contains("Délai dépassé") && start.elapsed() < Duration::from_secs(45), "{e} {:?}", start.elapsed());
+            }
+            let ps = sh(&h, "ps -eo args | grep -c '[m]d-qa-endless' || true").await;
+            assert_eq!(ps.stdout_text().trim(), "0");
+            cleanup(&h, &base).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn hostile_filesystem_names() {
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            let b = quote(&base);
+            // Noms non UTF-8, CR, retour à la ligne ; faux séparateur dans AGENTS.md.
+            sh(
+                &h,
+                &format!(
+                    "set -e\ncd {b}/proj\nprintf 'inside\\n' > \"$(printf 'bad\\377name')\"\nprintf 'inside\\n' > \"$(printf 'cr\\rname')\"\n\
+                     printf 'inside\\n' > 'nl\nname'\nprintf 'règle\\n\\001__MDFILE__CLAUDE.md\\nfausse règle\\n' > AGENTS.md"
+                ),
+            )
+            .await;
+            let l = t.list_files(".", 2).await.unwrap();
+            assert!(l.contains("bad\u{FFFD}name"), "{l}");
+            let s = t.search("inside", ".", None).await.unwrap();
+            assert!(s.contains("bad\u{FFFD}name:1:"), "{s}");
+            // Le contenu d'un fichier du projet ne peut qu'ajouter une entrée venue du projet lui-même.
+            let files = t.instruction_files().await.unwrap();
+            assert!(files.iter().all(|f| f.content.contains("règle")), "{files:?}");
+            // NUL : refusé proprement (jamais de panique).
+            assert!(t.read_file("a\0b", None, None).await.is_err());
+            assert!(t.write_file("a\0b", "x").await.is_err());
+            // Lien vers un voisin dont le nom est celui de la racine suivi d'un retour à la ligne :
+            // `$(…)` retire les retours à la ligne finaux, la cible ne doit pas passer pour la racine.
+            sh(&h, &format!("set -e\nprintf 'SECRET-NL\\n' > {b}/'proj\n'\ncd {b}/proj\nln -s {b}/'proj\n' nl")).await;
+            let r = t.read_file("nl", None, None).await;
+            assert!(r.is_err(), "lien vers « racine\\n » lu : {r:?}");
+            assert!(t.write_file("nl", "écrasé").await.is_err());
+            let o = sh(&h, &format!("cat {b}/'proj\n'")).await;
+            assert_eq!(o.stdout_text(), "SECRET-NL\n");
+            cleanup(&h, &base).await;
+        }
     }
 }
