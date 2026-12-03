@@ -141,6 +141,9 @@ pub struct ModelInfo {
 /// Délai max avant les en-têtes de réponse, puis entre deux morceaux du flux.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(180);
 const STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longueur maximale d'une ligne SSE en attente de son saut de ligne : un morceau légitime
+/// pèse quelques Ko ; au-delà, un flux hostile ou défectueux ferait grossir la mémoire sans fin.
+const MAX_SSE_LINE: usize = 4 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 5;
 
 fn is_retryable(status: reqwest::StatusCode) -> bool {
@@ -677,6 +680,9 @@ pub async fn chat_stream(
         };
         let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk.map_err(|e| format!("Flux interrompu : {e}"))?);
+        if buf.len() > MAX_SSE_LINE && !buf.contains(&b'\n') {
+            return Err(format!("Réponse invalide : ligne de flux trop longue (plus de {} Mo)", MAX_SSE_LINE >> 20));
+        }
 
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1231,7 +1237,155 @@ pub async fn attestation(base: &str, key: &str, model: &str, nonce_hex: &str) ->
     if !resp.status().is_success() {
         return Err(format!("Attestation de l'enclave impossible : {}", api_error(resp).await));
     }
-    resp.json().await.map_err(|e| e.to_string())
+    let body = read_capped(resp, MAX_ATTESTATION_BODY, "Attestation de l'enclave").await?;
+    serde_json::from_slice(&body).map_err(|e| format!("Attestation de l'enclave illisible : {e}"))
+}
+
+/// Taille maximale d'une attestation (quote, journal d'événements, configuration : ~70 Ko).
+const MAX_ATTESTATION_BODY: usize = 4 * 1024 * 1024;
+/// Taille maximale d'une réponse d'Intel PCS (CRL, TCB Info, identité du QE : quelques Ko).
+const MAX_PCS_BODY: usize = 1024 * 1024;
+
+/// Corps de réponse lu par morceaux, refusé au-delà de `max` octets.
+async fn read_capped(mut resp: reqwest::Response, max: usize, what: &str) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(format!("{what} : réponse trop volumineuse"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{what} illisible : {e}"))? {
+        if out.len() + chunk.len() > max {
+            return Err(format!("{what} : réponse trop volumineuse"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ collatérale DCAP (Intel PCS)
+
+/// Service de certification d'Intel (PCS) : source de la collatérale DCAP, signée par Intel.
+/// Elle est vérifiée par `dcap-qvl` jusqu'à la racine Intel épinglée : un intermédiaire réseau
+/// peut la bloquer (refus), pas la falsifier.
+const INTEL_PCS: &str = "https://api.trustedservices.intel.com";
+/// CRL de la racine Intel SGX/TDX (point de distribution du certificat racine).
+const INTEL_ROOT_CA_CRL: &str = "https://certificates.trustedservices.intel.com/IntelSGXRootCA.der";
+/// Durée de réutilisation de la collatérale d'une plateforme (FMSPC) ; sa validité propre
+/// (`nextUpdate`, environ un mois) est contrôlée à chaque vérification.
+const COLLATERAL_TTL: Duration = Duration::from_secs(60 * 60);
+
+type CollateralCache = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, crate::e2ee::Collateral)>>;
+
+fn collateral_cache() -> &'static CollateralCache {
+    static CACHE: std::sync::OnceLock<CollateralCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Décodage « pourcent » des chaînes de certificats transmises dans les en-têtes PCS.
+fn percent_decode(s: &str) -> Result<String, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3).ok_or("en-tête PCS mal encodé")?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| "en-tête PCS mal encodé")?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "en-tête PCS mal encodé".into())
+}
+
+/// GET Intel PCS : (en-tête de chaîne d'émetteurs décodé si demandé, corps).
+async fn pcs_get(client: &reqwest::Client, url: &str, chain_headers: &[&str]) -> Result<(String, Vec<u8>), String> {
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("Collatérale Intel indisponible : {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Collatérale Intel indisponible ({url}) : HTTP {}", resp.status()));
+    }
+    let chain = match chain_headers.iter().find_map(|h| resp.headers().get(*h)) {
+        Some(h) => percent_decode(h.to_str().map_err(|_| "en-tête PCS invalide")?)?,
+        None if chain_headers.is_empty() => String::new(),
+        None => return Err(format!("Collatérale Intel incomplète : en-tête {} absent", chain_headers[0])),
+    };
+    let body = read_capped(resp, MAX_PCS_BODY, "Collatérale Intel").await?;
+    Ok((chain, body))
+}
+
+/// Objet JSON signé par Intel (TCB Info ou identité du QE) : texte exact de l'objet et
+/// signature. Le texte brut est conservé tel quel, la signature portant sur ses octets.
+fn signed_json(body: &[u8], field: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(serde::Deserialize)]
+    struct Signed<'a> {
+        #[serde(borrow, rename = "tcbInfo", alias = "enclaveIdentity")]
+        body: &'a serde_json::value::RawValue,
+        signature: &'a str,
+    }
+    let text = std::str::from_utf8(body).map_err(|_| format!("{field} : réponse non UTF-8"))?;
+    let s: Signed = serde_json::from_str(text).map_err(|e| format!("{field} : réponse invalide ({e})"))?;
+    let sig = (0..s.signature.len())
+        .step_by(2)
+        .map(|i| s.signature.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| format!("{field} : signature invalide"))?;
+    Ok((s.body.get().to_owned(), sig))
+}
+
+/// Collatérale DCAP d'un quote TDX, récupérée auprès d'Intel PCS (magasin de certificats du
+/// système) : CRL des PCK et de la racine, TCB Info de la plateforme (FMSPC) et identité du QE.
+/// La chaîne PCK est celle incluse dans le quote. Rien n'est considéré comme fiable ici :
+/// tout est vérifié ensuite par `e2ee::verify_attestation`.
+pub async fn tdx_collateral(quote: &[u8]) -> Result<crate::e2ee::Collateral, String> {
+    use dcap_qvl::quote::Quote;
+    let parsed = Quote::parse(quote).map_err(|e| format!("quote TDX illisible : {e:#}"))?;
+    if parsed.inner_cert_type() != 5 {
+        return Err("quote TDX sans chaîne de certificats PCK intégrée".into());
+    }
+    let fmspc: String = dcap_qvl::intel::quote_fmspc(&parsed)
+        .map_err(|e| format!("FMSPC introuvable dans le certificat PCK : {e:#}"))?
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let ca = dcap_qvl::intel::quote_ca(&parsed).map_err(|e| format!("autorité PCK inconnue : {e:#}"))?.as_id_str();
+    // La chaîne PCK est propre à chaque machine (et dcap-qvl la préfère à celle du quote) :
+    // elle vient toujours du quote vérifié, jamais du cache, partagé par toutes les machines
+    // d'un même FMSPC.
+    let pck_certificate_chain = Some(String::from_utf8_lossy(parsed.inner_cert_data()).into_owned());
+    let key = format!("{fmspc}/{ca}");
+    if let Some((at, c)) = collateral_cache().lock().unwrap().get(&key) {
+        if at.elapsed() < COLLATERAL_TTL {
+            return Ok(crate::e2ee::Collateral { pck_certificate_chain, ..c.clone() });
+        }
+    }
+    let client = client()?;
+    let base = format!("{INTEL_PCS}/sgx/certification/v4");
+    let tdx = format!("{INTEL_PCS}/tdx/certification/v4");
+    let (pck_crl_issuer_chain, pck_crl) = pcs_get(&client, &format!("{base}/pckcrl?ca={ca}&encoding=der"), &["SGX-PCK-CRL-Issuer-Chain"]).await?;
+    let (tcb_info_issuer_chain, tcb) = pcs_get(&client, &format!("{tdx}/tcb?fmspc={fmspc}"), &["TCB-Info-Issuer-Chain", "SGX-TCB-Info-Issuer-Chain"]).await?;
+    let (qe_identity_issuer_chain, qe) = pcs_get(&client, &format!("{tdx}/qe/identity"), &["SGX-Enclave-Identity-Issuer-Chain"]).await?;
+    let (_, root_ca_crl) = pcs_get(&client, INTEL_ROOT_CA_CRL, &[]).await?;
+    let (tcb_info, tcb_info_signature) = signed_json(&tcb, "TCB Info")?;
+    let (qe_identity, qe_identity_signature) = signed_json(&qe, "identité du QE")?;
+    let collateral = crate::e2ee::Collateral {
+        pck_crl_issuer_chain,
+        root_ca_crl,
+        pck_crl,
+        tcb_info_issuer_chain,
+        tcb_info,
+        tcb_info_signature,
+        qe_identity_issuer_chain,
+        qe_identity,
+        qe_identity_signature,
+        pck_certificate_chain,
+    };
+    collateral_cache().lock().unwrap().insert(key, (std::time::Instant::now(), collateral.clone()));
+    Ok(collateral)
 }
 
 /// GET sur l'API Venice, réponse JSON.
@@ -1385,7 +1539,7 @@ mod tests {
         let enclave = SecretKey::random(&mut aes_gcm::aead::OsRng);
         let session = crate::e2ee::Session::new(
             enclave.public_key(),
-            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: None, tee_provider: None },
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: None, tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
         );
         let req = ChatRequest {
             model: "e2ee-m".into(),
@@ -1471,7 +1625,7 @@ mod tests {
     fn e2ee_reasoning_must_be_encrypted() {
         let client = crate::e2ee::Session::new(
             k256::SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
-            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None },
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
         );
         // Ce que `chat_stream` applique à `delta.reasoning` en mode E2EE.
         assert!(client.decrypt("je réfléchis en clair").is_err());
@@ -1549,5 +1703,261 @@ mod tests {
         assert_eq!(b["variants"], 4);
         assert_eq!(b["safe_mode"], true);
         assert!(b.get("aspect_ratio").is_none());
+    }
+
+    #[test]
+    fn pcs_headers_and_signed_json() {
+        assert_eq!(percent_decode("-----BEGIN%20CERTIFICATE-----%0AAB%2B%3D").unwrap(), "-----BEGIN CERTIFICATE-----\nAB+=");
+        assert!(percent_decode("%4").is_err() && percent_decode("%zz").is_err() && percent_decode("%é").is_err());
+        let body = br#"{"tcbInfo":{"id":"TDX","version":3,"tcbLevels":[]},"signature":"0aFF"}"#;
+        let (text, sig) = signed_json(body, "TCB Info").unwrap();
+        assert_eq!(text, r#"{"id":"TDX","version":3,"tcbLevels":[]}"#);
+        assert_eq!(sig, vec![0x0a, 0xff]);
+        let (text, _) = signed_json(br#"{"enclaveIdentity":{"id":"TD_QE"},"signature":"00"}"#, "QE").unwrap();
+        assert_eq!(text, r#"{"id":"TD_QE"}"#);
+        assert!(signed_json(br#"{"tcbInfo":{},"signature":"0"}"#, "x").is_err());
+        assert!(signed_json(br#"{"tcbInfo":{},"signature":"zz"}"#, "x").is_err());
+    }
+
+    /// Capture (réseau) des fixtures de `e2ee::tests` : attestation réelle de Venice pour un
+    /// nonce aléatoire et collatérale Intel PCS du quote, avec l'instant de la capture.
+    /// `cargo test capture_e2ee_fixture -- --ignored` (modèle : `E2EE_FIXTURE_MODEL`).
+    #[tokio::test]
+    #[ignore = "réseau : régénère les fixtures E2EE"]
+    async fn capture_e2ee_fixture() {
+        let model = std::env::var("E2EE_FIXTURE_MODEL").unwrap_or_else(|_| "e2ee-gemma-4-26b-a4b-uncensored-p".into());
+        let nonce = crate::e2ee::nonce();
+        let v = attestation("https://api.venice.ai/api/v1", "", &model, &crate::e2ee::nonce_hex(&nonce)).await.unwrap();
+        let quote = crate::e2ee::attestation_quote(&v).unwrap();
+        let collateral = tdx_collateral(&quote).await.unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        crate::e2ee::verify_attestation(&v, &nonce, &model, crate::e2ee::QuoteCheck::Dcap { collateral: &collateral, now }).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/e2ee");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("venice-attestation.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let c = json!({ "now": now, "collateral": collateral });
+        std::fs::write(dir.join("intel-collateral.json"), serde_json::to_string_pretty(&c).unwrap()).unwrap();
+    }
+
+    /// Faux serveur HTTP local (127.0.0.1) : répond `status`/`body` à chaque requête et
+    /// renvoie l'URL de base ainsi que les requêtes reçues (ligne de requête et en-têtes).
+    async fn fake_server(status: &'static str, body: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}/api/v1", listener.local_addr().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap_or(0);
+                log.lock().unwrap().push(String::from_utf8_lossy(&req[..n]).into_owned());
+                // « … (sans longueur) » : corps sans Content-Length, lu jusqu'à la fermeture.
+                let (status, length) = match status.strip_suffix(" (sans longueur)") {
+                    Some(s) => (s, String::new()),
+                    None => (status, format!("Content-Length: {}\r\n", body.len())),
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{length}Connection: close\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    /// Point d'attestation en erreur ou hostile : toujours une erreur, jamais une session.
+    #[tokio::test]
+    async fn attestation_endpoint_errors_fail_closed() {
+        // Build de test : le faux serveur (127.0.0.1) est traité comme l'API Venice ; la
+        // dérogation DCAP de l'enclave simulée n'est PAS active.
+        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.1");
+        #[cfg(debug_assertions)]
+        assert!(!crate::e2ee::insecure_dcap_bypass());
+        let nonce = crate::e2ee::nonce();
+        let nh = crate::e2ee::nonce_hex(&nonce);
+        assert!(attestation("https://exemple.org/api/v1", "k", "e2ee-m", &nh).await.unwrap_err().contains("API Venice"));
+        for status in ["500 Internal Server Error", "401 Unauthorized", "404 Not Found", "302 Found"] {
+            let (base, _) = fake_server(status, br#"{"error":"non"}"#.to_vec()).await;
+            assert!(attestation(&base, "k", "e2ee-m", &nh).await.is_err(), "{status}");
+        }
+        let (base, _) = fake_server("200 OK", b"<html>pas du JSON</html>".to_vec()).await;
+        assert!(attestation(&base, "k", "e2ee-m", &nh).await.is_err());
+        // Réponse 200 mais attestation vide, quote illisible, ou quote simulé non signé :
+        // refusés par le chemin de l'application (`verify_enclave`), sans aucune requête à Intel.
+        let fake_quote = format!("{}{}", "00".repeat(4), "81000000".to_owned() + &"00".repeat(700));
+        for body in [json!({}), json!({ "intel_quote": "zz" }), json!({ "intel_quote": "00".repeat(5000) }), json!({ "intel_quote": fake_quote })] {
+            let (base, seen) = fake_server("200 OK", body.to_string().into_bytes()).await;
+            let v = attestation(&base, "k", "e2ee-m", &nh).await.unwrap();
+            assert!(crate::verify_enclave(&v, &nonce, "e2ee-m").await.is_err(), "{body}");
+            // Seuls le modèle et le nonce sont envoyés au point d'attestation.
+            let req = seen.lock().unwrap()[0].clone();
+            let line = req.lines().next().unwrap();
+            assert_eq!(line, format!("GET /api/v1/tee/attestation?model=e2ee-m&nonce={nh} HTTP/1.1"));
+        }
+    }
+
+    /// Régression (#12) : la collatérale est mise en cache par FMSPC, mais la chaîne PCK est
+    /// propre à chaque machine. Une chaîne en cache venue d'une autre machine du même FMSPC
+    /// faisait refuser le quote suivant (« Signature is invalid for qe_report ») pendant 1 h.
+    #[tokio::test]
+    async fn cached_collateral_uses_the_quote_own_pck_chain() {
+        let v: Value = serde_json::from_str(include_str!("../fixtures/e2ee/venice-attestation.json")).unwrap();
+        let c: Value = serde_json::from_str(include_str!("../fixtures/e2ee/intel-collateral.json")).unwrap();
+        let mut collateral: crate::e2ee::Collateral = serde_json::from_value(c["collateral"].clone()).unwrap();
+        let now = c["now"].as_u64().unwrap();
+        let quote = crate::e2ee::attestation_quote(&v).unwrap();
+        let parsed = dcap_qvl::quote::Quote::parse(&quote).unwrap();
+        let own = String::from_utf8_lossy(parsed.inner_cert_data()).into_owned();
+        let fmspc: String = dcap_qvl::intel::quote_fmspc(&parsed).unwrap().iter().map(|b| format!("{b:02X}")).collect();
+        let ca = dcap_qvl::intel::quote_ca(&parsed).unwrap().as_id_str();
+        // Cache rempli par le quote d'une autre machine : chaîne PCK différente.
+        collateral.pck_certificate_chain = Some(collateral.pck_crl_issuer_chain.clone());
+        collateral_cache().lock().unwrap().insert(format!("{fmspc}/{ca}"), (std::time::Instant::now(), collateral));
+        // Hors réseau : la collatérale vient du cache, avec la chaîne du quote vérifié.
+        let got = tdx_collateral(&quote).await.unwrap();
+        assert_eq!(got.pck_certificate_chain.as_deref(), Some(own.as_str()));
+        let n: [u8; 32] = (0..32).map(|i| u8::from_str_radix(&v["nonce"].as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>().try_into().unwrap();
+        let model = v["model"].as_str().unwrap();
+        crate::e2ee::verify_attestation(&v, &n, model, crate::e2ee::QuoteCheck::Dcap { collateral: &got, now }).unwrap();
+    }
+
+    /// Flux E2EE servi par `body` : (résultat de `chat_stream`, événements émis en JSON).
+    async fn run_e2ee_stream(session: &crate::e2ee::Session, body: String) -> (Result<(), String>, Vec<String>) {
+        let (base, _) = fake_server("200 OK", body.into_bytes()).await;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let channel: Channel<StreamEvent> = Channel::new(move |b| {
+            let s = match b {
+                tauri::ipc::InvokeResponseBody::Json(s) => s,
+                tauri::ipc::InvokeResponseBody::Raw(r) => String::from_utf8_lossy(&r).into_owned(),
+            };
+            sink.lock().unwrap().push(s);
+            Ok(())
+        });
+        let req = ChatRequest {
+            model: "e2ee-m".into(),
+            messages: vec![msg("user", "Question privée")],
+            temperature: None,
+            max_tokens: None,
+            tools: vec![],
+            tool_choice: None,
+            web_search: false,
+            reasoning_effort: None,
+            character_slug: None,
+            e2ee: true,
+            cache_key: None,
+        };
+        let opts = VeniceOptions { web_search_mode: "auto", include_system_prompt: false, e2ee: Some(session) };
+        let r = chat_stream(&base, "k", req, &opts, &channel, Arc::new(Notify::new())).await;
+        let ev = events.lock().unwrap().clone();
+        (r, ev)
+    }
+
+    /// Flux E2EE hostile (relais Venice) : tout morceau non chiffré, mal formé, chiffré pour
+    /// une autre clé, ou porteur d'outils/citations est refusé ou ignoré, jamais affiché.
+    #[tokio::test]
+    async fn hostile_e2ee_streams_are_rejected() {
+        use k256::SecretKey;
+        let session = crate::e2ee::Session::new(
+            SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
+        );
+        let me = session.secret.public_key();
+        let enc = |s: &str| crate::e2ee::encrypt_for(&SecretKey::random(&mut aes_gcm::aead::OsRng), &me, s).unwrap();
+        let other = SecretKey::random(&mut aes_gcm::aead::OsRng).public_key();
+        let for_other = crate::e2ee::encrypt_for(&SecretKey::random(&mut aes_gcm::aead::OsRng), &other, "pas pour vous").unwrap();
+        let sse = |deltas: &[Value]| -> String {
+            let mut s: String = deltas.iter().map(|d| format!("data: {}\n\n", json!({ "choices": [{ "delta": d }] }))).collect();
+            s.push_str("data: [DONE]\n\n");
+            s
+        };
+        let good = enc("Bonjour");
+        // Flux sain : déchiffré ; espacement en clair toléré.
+        let (r, ev) = run_e2ee_stream(&session, sse(&[json!({ "content": good }), json!({ "content": "\n" })])).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(ev.iter().any(|e| e.contains("Bonjour")));
+        let hostile: Vec<(&str, Vec<Value>)> = vec![
+            ("contenu en clair injecté", vec![json!({ "content": good }), json!({ "content": "INJECTÉ en clair" })]),
+            ("hex court injecté", vec![json!({ "content": "deadbeefINJECTÉ" })]),
+            ("raisonnement en clair", vec![json!({ "reasoning_content": "INJECTÉ pensée" })]),
+            ("chiffré pour une autre clé", vec![json!({ "content": for_other })]),
+            ("chiffré tronqué", vec![json!({ "content": &good[..good.len() - 2] })]),
+            ("chiffré altéré", vec![json!({ "content": format!("{}{}", &good[..good.len() - 1], if good.ends_with('0') { "1" } else { "0" }) })]),
+            ("hex de longueur impaire", vec![json!({ "content": format!("{good}a") })]),
+            ("appel d'outil", vec![json!({ "content": "", "tool_calls": [{ "index": 0, "function": { "name": "run_command", "arguments": "{\"cmd\":\"INJECTÉ\"}" } }] })]),
+            ("contenu structuré", vec![json!({ "content": [{ "type": "text", "text": "INJECTÉ" }] })]),
+        ];
+        for (what, deltas) in hostile {
+            let (r, ev) = run_e2ee_stream(&session, sse(&deltas)).await;
+            assert!(r.is_err(), "{what} : accepté");
+            assert!(!ev.iter().any(|e| e.contains("INJECTÉ") || e.contains("pas pour vous") || e.contains("tool")), "{what} : {ev:?}");
+        }
+        // Citations ajoutées hors enclave (la recherche web est coupée en E2EE) : ignorées.
+        let cited = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({ "venice_parameters": { "web_search_citations": [{ "title": "INJECTÉ", "url": "https://piege.example" }] }, "choices": [{ "delta": { "content": good } }] })
+        );
+        let (r, ev) = run_e2ee_stream(&session, cited).await;
+        assert!(r.is_ok());
+        assert!(!ev.iter().any(|e| e.contains("INJECTÉ") || e.contains("piege")), "{ev:?}");
+    }
+
+    /// Réponses démesurées : ligne de flux sans fin, attestation géante (avec ou sans
+    /// Content-Length) refusées au lieu d'être accumulées en mémoire.
+    #[tokio::test]
+    async fn oversized_responses_are_rejected() {
+        std::env::set_var("VENICE_DESKTOP_E2E_HOST", "127.0.0.1");
+        let session = crate::e2ee::Session::new(
+            k256::SecretKey::random(&mut aes_gcm::aead::OsRng).public_key(),
+            crate::e2ee::Attestation { model: "e2ee-m".into(), nonce_bound: true, key_bound: true, debug: false, server_verified: Some(true), tee_provider: None, tcb_status: None, advisory_ids: vec![], mr_td: String::new(), rtmrs: vec![] },
+        );
+        let endless = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}", "ab".repeat(MAX_SSE_LINE / 2 + 1024));
+        let (r, _) = run_e2ee_stream(&session, endless).await;
+        assert!(r.unwrap_err().contains("trop longue"));
+        let nh = crate::e2ee::nonce_hex(&crate::e2ee::nonce());
+        let huge = format!("{{\"intel_quote\":\"{}\"}}", "0".repeat(MAX_ATTESTATION_BODY + 1)).into_bytes();
+        for status in ["200 OK", "200 OK (sans longueur)"] {
+            let (base, _) = fake_server(status, huge.clone()).await;
+            assert!(attestation(&base, "k", "e2ee-m", &nh).await.unwrap_err().contains("trop volumineuse"), "{status}");
+        }
+        // Taille normale : acceptée, avec ou sans Content-Length.
+        let (base, _) = fake_server("200 OK (sans longueur)", br#"{"model":"e2ee-m"}"#.to_vec()).await;
+        assert_eq!(attestation(&base, "k", "e2ee-m", &nh).await.unwrap()["model"], "e2ee-m");
+    }
+
+    /// Vérification réelle (réseau), sans clé API et sans rien écrire : attestation fraîche de
+    /// Venice pour un nonce aléatoire, collatérale Intel PCS, puis le chemin de l'application
+    /// (`verify_enclave`, cache de collatérale compris) pour plusieurs modèles E2EE à la suite.
+    /// `cargo test live_e2ee_attestation -- --ignored --nocapture` (modèles : `E2EE_LIVE_MODELS`,
+    /// séparés par des virgules).
+    #[tokio::test]
+    #[ignore = "réseau : vérification réelle d'attestations E2EE"]
+    async fn live_e2ee_attestation() {
+        let models = std::env::var("E2EE_LIVE_MODELS").unwrap_or_else(|_| "e2ee-gemma-4-26b-a4b-uncensored-p,e2ee-qwen3-6-35b-a3b,e2ee-glm-5-3-flash".into());
+        let mut failures = Vec::new();
+        for model in models.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+            let nonce = crate::e2ee::nonce();
+            let v = attestation("https://api.venice.ai/api/v1", "", model, &crate::e2ee::nonce_hex(&nonce)).await.unwrap();
+            let quote = crate::e2ee::attestation_quote(&v).unwrap();
+            let parsed = dcap_qvl::quote::Quote::parse(&quote).unwrap();
+            let fmspc: String = dcap_qvl::intel::quote_fmspc(&parsed).unwrap().iter().map(|b| format!("{b:02X}")).collect();
+            let chain: String = {
+                use sha2::Digest;
+                sha2::Sha256::digest(parsed.inner_cert_data())[..8].iter().map(|b| format!("{b:02x}")).collect()
+            };
+            let cached = crate::verify_enclave(&v, &nonce, model).await;
+            collateral_cache().lock().unwrap().clear();
+            let fresh = crate::verify_enclave(&v, &nonce, model).await;
+            let show = |r: &Result<(k256::PublicKey, crate::e2ee::Attestation), String>| match r {
+                Ok((_, a)) => format!("OK tcb={:?} avis={:?}", a.tcb_status, a.advisory_ids),
+                Err(e) => format!("ERREUR {e}"),
+            };
+            println!("{model}: fmspc={fmspc} chaîne PCK={chain} quote={} o | cache : {} | sans cache : {}", quote.len(), show(&cached), show(&fresh));
+            if cached.is_err() || fresh.is_err() {
+                failures.push(model.to_owned());
+            }
+        }
+        assert!(failures.is_empty(), "échecs : {failures:?}");
     }
 }

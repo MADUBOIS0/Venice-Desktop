@@ -29,6 +29,9 @@ export async function launch(prepare = () => {}, { keepHome = false } = {}) {
     VENICE_API_KEY: "cle-e2e",
     // Build de développement : le faux serveur local est traité comme l'API Venice.
     VENICE_DESKTOP_E2E_HOST: "127.0.0.1",
+    // Build de développement : l'enclave simulée (e2e/enclave.mjs) produit un quote TDX non
+    // signé ; la vérification DCAP est sautée (variante absente des builds de production).
+    VENICE_DESKTOP_E2E_INSECURE_DCAP: "1",
     // Build de développement : sauvegarde chiffrée écrite/lue ici au lieu de la boîte de dialogue.
     VENICE_DESKTOP_E2E_FILE: join(root, "sauvegarde.vdbk"),
   };

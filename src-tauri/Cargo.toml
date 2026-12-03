@@ -20,7 +20,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "zip"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "http2", "charset", "multipart"] }
 tokio = { version = "1", features = ["sync", "macros", "process", "io-util", "time", "rt", "net"] }
 futures-util = "0.3"
@@ -40,6 +40,9 @@ hkdf = "0.12"
 sha2 = "0.10"
 sha3 = "0.10"
 aes-gcm = "0.10"
+# Vérification DCAP locale des quotes Intel TDX (signature, chaîne PCK, statut TCB).
+# Sans la fonctionnalité « report » : la collatérale est récupérée par notre propre client (venice.rs).
+dcap-qvl = { version = "0.7.1", default-features = false, features = ["std", "ring", "default-x509"] }
 # Sauvegardes chiffrées par phrase de passe.
 argon2 = "0.5"
 tauri-plugin-global-shortcut = "2"

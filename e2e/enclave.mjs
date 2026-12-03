@@ -1,5 +1,7 @@
 // Enclave simulée pour les modèles E2EE : attestation TDX minimale liant le nonce du client
 // et l'adresse de la clé de l'enclave, puis chiffrement ECDH secp256k1 + HKDF + AES-256-GCM.
+// Le quote n'est pas signé : l'application ne l'accepte qu'en build de développement, avec
+// VENICE_DESKTOP_E2E_INSECURE_DCAP=1 (posé par harness.mjs).
 import { createCipheriv, createDecipheriv, createECDH, createHash, hkdfSync, randomBytes } from "node:crypto";
 
 const M = (1n << 64n) - 1n;
