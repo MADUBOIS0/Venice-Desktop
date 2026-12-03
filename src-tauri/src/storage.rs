@@ -191,7 +191,9 @@ impl Default for Settings {
             command_timeout: 120,
             mcp_always_allow: Vec::new(),
             max_steps: 100,
-            default_permission: "auto".into(),
+            // Sécurité : écritures dans le projet auto-approuvées, commandes et écritures hors
+            // projet soumises à approbation (pas d'exécution sans clic via une injection de prompt).
+            default_permission: "acceptEdits".into(),
             auto_continue: true,
             auto_compact_percent: 80,
             check_updates: true,
@@ -934,7 +936,31 @@ mod tests {
         // Valeurs par défaut respectueuses de la vie privée.
         assert!(s.encrypt_data && s.private_only && s.image_safe_mode && !s.venice_system_prompt);
         assert_eq!(s.base_url, crate::venice::DEFAULT_BASE_URL);
-        assert_eq!(s.default_permission, "auto");
+        assert_eq!(s.default_permission, "acceptEdits");
+    }
+
+    #[test]
+    fn default_permission_is_prudent_but_explicit_choice_kept() {
+        // Pas de fichier (valeurs par défaut) ou fichier sans la clé : acceptEdits.
+        assert_eq!(Settings::default().default_permission, "acceptEdits");
+        let mut s: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        migrate_settings(&mut s);
+        assert_eq!(s.default_permission, "acceptEdits");
+        // Fichier illisible : `load_settings` retombe sur les valeurs par défaut.
+        let s: Settings = serde_json::from_slice(b"{corrompu").unwrap_or_default();
+        assert_eq!(s.default_permission, "acceptEdits");
+        assert!(s.encrypt_data);
+        // Choix explicite conservé à la lecture, à la migration et à la réécriture.
+        for mode in ["auto", "ask", "acceptEdits"] {
+            let raw = format!(r#"{{"defaultPermission":"{mode}","settingsVersion":0}}"#);
+            let mut s: Settings = serde_json::from_str(&raw).unwrap();
+            migrate_settings(&mut s);
+            assert_eq!(s.default_permission, mode);
+            let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!(back.default_permission, mode);
+        }
+        // Le champ est toujours sérialisé : un fichier écrit par l'application le contient.
+        assert!(serde_json::to_value(Settings::default()).unwrap().get("defaultPermission").is_some());
     }
 
     #[test]

@@ -259,7 +259,8 @@ export function newChat() {
     mcp: true,
     media,
     promptId: state.settings.systemPrompts.some((p) => p.id === state.settings.defaultPrompt) ? state.settings.defaultPrompt : "",
-    permissionMode: state.settings.defaultPermission ?? "auto",
+    // Repli prudent : jamais Autonome sans choix explicite de l'utilisateur.
+    permissionMode: state.settings.defaultPermission ?? "acceptEdits",
     projectId: state.projectFilter || undefined,
   };
   state.selectedModel = defaultModelFor(state.mode);
