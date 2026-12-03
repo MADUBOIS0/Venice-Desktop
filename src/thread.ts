@@ -240,12 +240,17 @@ function branchNav(m: Message): string {
   </span>`;
 }
 
-/** Risque déduit du nom quand la définition n'est pas (encore) chargée. */
+/**
+ * Risque déduit du nom quand la définition n'est pas (encore) chargée.
+ * Un outil non déclaré est traité comme une commande (« exec ») : toujours approuvé.
+ */
 export function guessRisk(name: string): Risk {
   if (name === "write_file" || name === "edit_file") return "write";
   if (name === "run_command") return "exec";
+  if (name === "fetch_url") return "net";
   if (name.startsWith("mcp_")) return "mcp";
-  return "read";
+  if (["web_search", "list_files", "read_file", "search_files", "git_status", "git_diff", "git_log", "search_project_files"].includes(name)) return "read";
+  return "exec";
 }
 
 const nearBottom = () => el.messages.scrollHeight - el.messages.scrollTop - el.messages.clientHeight < 120;

@@ -435,7 +435,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
     if (ctx.system && (risk === "read" || risk === "write")) {
       tc.outside = (await api.toolOutside(ctx, tc.name, tc.arguments).catch(() => null)) ?? undefined;
     }
-    if (needsApproval(risk, tc.name, conv.permissionMode ?? "ask", state.settings, !!tc.outside)) {
+    if (needsApproval(risk, tc.name, conv.permissionMode ?? "ask", state.settings, !!tc.outside, !!ctx.workspace)) {
       if (risk === "write") {
         try {
           tc.diff = (await api.previewTool(ctx, tc.name, tc.arguments)) ?? undefined;

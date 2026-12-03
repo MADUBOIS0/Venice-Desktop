@@ -428,7 +428,8 @@ export interface ToolContext {
   project?: string;
 }
 
-export type Risk = "read" | "write" | "exec" | "mcp";
+/** `net` : requête vers une URL choisie par le modèle (fetch_url), approuvée en mode Code. */
+export type Risk = "read" | "write" | "exec" | "net" | "mcp";
 
 export interface ToolDef {
   definition: { type: "function"; function: { name: string; description: string; parameters: unknown } };
