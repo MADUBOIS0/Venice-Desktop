@@ -510,11 +510,12 @@ fn save_project(app: AppHandle, project: storage::Project) -> CmdResult<()> {
 
 /// Fichiers de référence à joindre pour une question : en entier, ou extraits pertinents (gros projets).
 #[tauri::command]
-async fn project_context(app: AppHandle, id: String, query: String) -> CmdResult<knowledge::ProjectContext> {
+async fn project_context(app: AppHandle, id: String, query: String, e2ee: bool) -> CmdResult<knowledge::ProjectContext> {
     let p = storage::load_project(&app, &id)?;
     let settings = storage::load_settings(&app)?;
-    // Recherche sémantique (optionnelle) seulement quand les fichiers ne sont pas joints en entier.
-    let semantic = if semantic::enabled(&settings) && knowledge::total_chars(&p) > knowledge::FULL_CONTEXT_CHARS {
+    // Recherche sémantique (optionnelle) seulement quand les fichiers ne sont pas joints en
+    // entier, et jamais pour un modèle E2EE (recherche par mots-clés locale à la place).
+    let semantic = if semantic::enabled_for(&settings, e2ee) && knowledge::total_chars(&p) > knowledge::FULL_CONTEXT_CHARS {
         match semantic::scores(&app, &settings, &api_key()?, &p, &knowledge::chunks(&p), &query).await {
             Ok(s) => Some(s),
             Err(e) => {
