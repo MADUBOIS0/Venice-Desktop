@@ -489,8 +489,13 @@ function waitApproval(run: RunState, tc: ToolCallRec): Promise<"allow" | "always
   return new Promise((resolve) => {
     run.approvals.set(tc.id, (d) => {
       run.approvals.delete(tc.id);
+      // Marqueur « approbation en attente » de la barre latérale et du panneau des tâches.
+      renderSidebar();
+      runsChanged();
       resolve(d);
     });
+    renderSidebar();
+    runsChanged();
   });
 }
 

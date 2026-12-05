@@ -855,6 +855,19 @@ const DICT: Record<string, Entry> = {
   bgApprovalNeeded: { fr: "« {title} » attend votre approbation", en: "“{title}” needs your approval" },
   bgRunDone: { fr: "« {title} » : {text}", en: "“{title}”: {text}" },
   // (tasks-ui.ts : clés du panneau des tâches ci-dessous)
+  tasksTitle: { fr: "Tâches en cours dans toutes les conversations", en: "Running tasks across all conversations" },
+  tasksPanelAria: { fr: "Tâches en cours", en: "Running tasks" },
+  tasksHeading: { fr: "Tâches", en: "Tasks" },
+  tasksRunningOne: { fr: "1 tâche en cours", en: "1 task running" },
+  tasksRunningMany: { fr: "{n} tâches en cours", en: "{n} tasks running" },
+  tasksEmpty: { fr: "Aucune tâche en cours.", en: "No running tasks." },
+  approvalsPendingOne: { fr: "1 approbation en attente", en: "1 approval pending" },
+  approvalsPendingMany: { fr: "{n} approbations en attente", en: "{n} approvals pending" },
+  taskAwaitingApproval: { fr: "En attente de votre approbation", en: "Awaiting your approval" },
+  taskApproveIn: { fr: "Approuver dans la conversation", en: "Approve in conversation" },
+  taskOpen: { fr: "Ouvrir", en: "Open" },
+  taskStop: { fr: "Arrêter cette tâche", en: "Stop this task" },
+  taskStopAll: { fr: "Tout arrêter", en: "Stop all" },
 
   // ---------------------------------------------------------------- run.ts
   autoContinueText: { fr: "Continue : exécute directement les actions annoncées avec les outils, sans les décrire.", en: "Continue: directly execute the announced actions with the tools, without describing them." },

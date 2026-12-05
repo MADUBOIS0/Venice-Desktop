@@ -1,7 +1,8 @@
 # Exécution parallèle de plusieurs agents — document de conception (brouillon v2)
 
-> Statut : **brouillon validé** — décisions actées (voir §5), implémentation en cours sur
-> `feat/multi-agent`. Aucun changement sur `main` avant validation.
+> Statut : **itération 1 livrée** (conversations parallèles, voir §6) — décisions actées
+> (voir §5). Les tâches multiples *dans une même conversation* et l'orchestrateur restent à
+> faire.
 
 ## Décisions actées (récap)
 
@@ -323,11 +324,40 @@ modèle) pour les branches futures :
 
 ## 5. Décisions de cadrage (validées)
 
-1. **Migration du format** : lecture tolérante (`messages` absorbé en `items`), écriture
-   systématique au nouveau format (option 3). ✅
+1. **Migration du format** : ~~lecture tolérante (`messages` absorbé en `items`), écriture
+   systématique au nouveau format (option 3)~~ → remplacé (déc. 2026) par le **modèle additif**
+   du §1.5/§2.1 : `messages[]` inchangé + `Message.taskId` et `Conversation.tasks` optionnels.
+   Aucune migration, fichiers lisibles par les anciennes versions. ✅
 2. **Tâche d'une conversation Chat** : une nouvelle question pendant qu'une réponse tourne
    crée une **tâche parallèle** (deux réponses dans le fil). ✅
 3. **Arrêt (Échap / stop)** : arrête la **tâche sélectionnée** ; le panneau « tâches » expose
    un bouton « tout arrêter ». ✅
 4. **Transcription de fichiers / dictée vocale** : restent des **opérations uniques
    (bloquantes)** au MVP. ✅
+
+## 6. Itération 1 — conversations parallèles (livrée)
+
+Périmètre retenu : **une exécution par conversation**, plusieurs conversations en parallèle, et
+changement de conversation libre pendant la génération (comme les sessions de Claude Code
+Desktop). Les tâches multiples dans une même conversation (§2.1) viennent ensuite.
+
+- **Conversations « vivantes »** (`state.live`) : l'objet `Conversation` d'une exécution reste en
+  mémoire jusqu'à sa fin ; `openConversation` le réutilise au lieu de relire le disque. La boucle
+  enregistre **sa** conversation (`saveConv(conv)`, plus `saveCurrent()`) et ne redessine que si
+  elle est affichée (`shown(conv)`).
+- **`RunState` par conversation** (`state.runs`) : `busy`, `activity`, `approvals`, `lastRun`,
+  `queued`. Les accesseurs `state.busy`/`activity`/`approvals`/`lastRun` sont en lecture seule
+  et désignent la conversation affichée.
+- **File d'attente** : réglage `maxParallelRuns` (défaut 4, Réglages → Agent). Au-delà, la tâche
+  affiche « En file d'attente » et démarre dès qu'une place se libère (FIFO). Arrêter une tâche
+  en attente la termine aussitôt.
+- **Arrêt** : Échap / bouton arrête la conversation affichée (`stop`), `stopRun(run)` une tâche
+  précise, `stopAll()` toutes.
+- **Panneau des tâches** (`tasks-ui.ts`) : indicateur « N tâches » dans la barre du haut,
+  liste des exécutions actives (phase, durée, en attente / approbation requise), ouvrir,
+  arrêter, tout arrêter. Rafraîchi par l'événement `venice:runs`.
+- **Notifications in-app** : toast quand une tâche en arrière-plan se termine ou demande une
+  approbation ; marqueurs `running` / `waiting` dans la barre latérale.
+- **Sûreté** : supprimer une conversation en cours l'arrête et elle n'est jamais réenregistrée ;
+  renommer agit sur l'objet vivant ; les mises à jour attendent qu'aucune tâche ne tourne.
+- **Clé de cache** par exécution (`${conv.id}:${run.id}`) — déjà en place.

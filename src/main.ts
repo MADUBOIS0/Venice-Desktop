@@ -21,6 +21,7 @@ import { initTemplates } from "./templates-ui";
 import { checkBudget } from "./budget";
 import { openGallery } from "./gallery-ui";
 import { initVoice, stopVoice } from "./voice-ui";
+import { closeTasksPanel } from "./tasks-ui";
 import "./attachments";
 
 $("#open-settings").addEventListener("click", () => openSettings());
@@ -132,6 +133,8 @@ window.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && !el.wsMenu.hidden) {
     e.preventDefault();
     toggleWsMenu(false);
+  } else if (e.key === "Escape" && closeTasksPanel()) {
+    e.preventDefault();
   } else if (e.key === "Escape" && document.querySelector("dialog[open]")) {
     // WebKitGTK ne ferme pas toujours le <dialog> natif avec Échap.
     e.preventDefault();
