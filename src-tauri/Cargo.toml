@@ -18,7 +18,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "zip"] }
+# Sans la fonctionnalité « zip » : les artefacts de mise à jour v2 (createUpdaterArtifacts: true)
+# sont les installateurs bruts (.exe/.msi, .AppImage) ; elle n'ajoutait que zip 4.x (RUSTSEC-2026-0367,
+# -0368, -0369, -0429, -0545, -0548), non corrigé dans la branche 4 exigée par le plugin.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "http2", "charset", "multipart"] }

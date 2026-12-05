@@ -1,4 +1,5 @@
-// Mises à jour : bandeau, installation signée en un clic, vérification périodique.
+// Mises à jour : bandeau, installation signée en un clic (build signé seulement),
+// sinon lien vers la page de la release ; vérification périodique.
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
 import { escapeHtml } from "./markdown";
@@ -22,9 +23,9 @@ function renderUpdateBanner() {
   el.updateBanner.innerHTML = `<span>🎉 <strong>Venice Desktop ${escapeHtml(u.latest)}</strong> ${t("updateAvailable")} ${escapeHtml(u.current)}).</span>
     <span class="row">
       ${updaterSupported
-        ? `<button type="button" class="btn-primary sm" data-upd="install">${t("installRestart")}</button>`
-        : `<button type="button" class="btn-primary sm" data-upd="download">${u.assetName ? `${t("downloadWord")} ${escapeHtml(u.assetName.replace(/^.*\./, "."))}` : t("downloadWord")}</button>`}
-      <button type="button" class="btn-ghost sm" data-upd="notes">${t("whatsNew")}</button>
+        ? `<button type="button" class="btn-primary sm" data-upd="install">${t("installRestart")}</button>
+      <button type="button" class="btn-ghost sm" data-upd="notes">${t("whatsNew")}</button>`
+        : `<button type="button" class="btn-primary sm" data-upd="notes">${t("openReleasePage")}</button>`}
       <button type="button" class="btn-ghost sm" data-upd="skip">${t("skipVersion")}</button>
       <button type="button" class="icon-btn sm" data-upd="close" title="${t("closeWord")}">×</button>
     </span>`;
@@ -35,8 +36,9 @@ el.updateBanner.addEventListener("click", (e) => {
   const action = (e.target as HTMLElement).closest<HTMLElement>("[data-upd]")?.dataset.upd;
   const u = state.update;
   if (!action || !u) return;
-  if (action === "download") openUrl(u.assetUrl ?? u.releaseUrl).catch((err) => toast(errMsg(err), true));
-  if (action === "install") installUpdate();
+  // Installation automatique uniquement dans un build signé (clé publique intégrée) ;
+  // sinon, seule la page de la release est proposée : l'utilisateur choisit l'installateur.
+  if (action === "install" && updaterSupported) installUpdate();
   if (action === "notes") openUrl(u.releaseUrl).catch((err) => toast(errMsg(err), true));
   if (action === "skip") {
     state.settings.skippedVersion = u.latest;
