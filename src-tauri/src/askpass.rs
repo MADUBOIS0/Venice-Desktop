@@ -219,9 +219,6 @@ fn listen(app: &AppHandle) -> Option<String> {
 /// Le relais écoute-t-il encore à `addr` ? Une socket Unix peut disparaître (nettoyage de /tmp)
 /// ou son dossier être remplacé : elle doit exister, être à nous et dans le dossier privé.
 fn listener_alive(addr: &str) -> bool {
-    if addr.is_empty() {
-        return false;
-    }
     #[cfg(unix)]
     if let Some(path) = addr.strip_prefix(UNIX_PREFIX) {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -230,14 +227,25 @@ fn listener_alive(addr: &str) -> bool {
         return crate::ssh::control_dir().is_some_and(|d| p.parent() == Some(d.as_path()))
             && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid);
     }
-    true
+    // TCP : vivant dès qu'une adresse est attribuée.
+    !addr.is_empty()
 }
 
+/// Longueur maximale d'un chemin de socket Unix : `sun_path` fait 104 octets sous macOS et les
+/// BSD (108 sous Linux), zéro final compris.
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize = 103;
+
 /// Socket Unix du relais dans `dir` (dossier privé), fermée aux autres (0600). Les sockets
-/// laissées par une instance précédente arrêtée sont supprimées.
+/// laissées par une instance précédente arrêtée sont supprimées. Chemin trop long pour
+/// `sun_path` : None (repli sur TCP local et jeton).
 #[cfg(unix)]
 fn bind_unix(dir: &std::path::Path) -> Option<(std::os::unix::net::UnixListener, std::path::PathBuf)> {
     use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("askpass-{}.sock", std::process::id()));
+    if path.as_os_str().len() > MAX_SOCKET_PATH {
+        return None;
+    }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
@@ -247,7 +255,6 @@ fn bind_unix(dir: &std::path::Path) -> Option<(std::os::unix::net::UnixListener,
             }
         }
     }
-    let path = dir.join(format!("askpass-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = std::os::unix::net::UnixListener::bind(&path).ok()?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok()?;
@@ -588,11 +595,17 @@ mod tests {
     #[tokio::test]
     async fn unix_relay_is_private_and_concurrent() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("md-askpass-{}", uuid::Uuid::new_v4().simple()));
+        // Dossier court : sous macOS, `temp_dir()` (/var/folders/…) dépasse la limite de `sun_path`.
+        let dir = std::path::PathBuf::from("/tmp").join(format!("md-ap-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        // Chemin trop long pour `sun_path` : pas de socket (repli TCP).
+        assert!(bind_unix(&dir.join("x".repeat(MAX_SOCKET_PATH))).is_none());
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let dead = dir.join("askpass-1.sock");
-        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        // Socket morte : fichier de socket sans écoute en flux. Datagramme plutôt qu'un
+        // UnixListener fermé : un test voisin qui lance un processus pourrait hériter de ce
+        // dernier entre fork et exec, et la connexion réussirait alors.
+        drop(std::os::unix::net::UnixDatagram::bind(&dead).unwrap());
         let (listener, path) = bind_unix(&dir).unwrap();
         assert!(!dead.exists(), "socket morte non supprimée");
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
