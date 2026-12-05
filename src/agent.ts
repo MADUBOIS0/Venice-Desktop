@@ -256,10 +256,25 @@ const STATUS_LABEL = (): Record<ToolCallRec["status"], string> => ({
  */
 function suspiciousCommand(cmd: string): boolean {
   if (cmd.length > 200 || /[\r\n]/.test(cmd) || /\s{8,}/.test(cmd)) return true;
-  // Espaces de largeur nulle, marques et contrôles bidirectionnels, BOM.
+  // Espaces de largeur nulle, marques et contrôles bidirectionnels (dont la marque de lettre arabe
+  // U+061C), BOM, trait d'union conditionnel (U+00AD), remplissages hangul invisibles et caractères
+  // de contrôle C0 (hors tabulation, CR et LF) ou DEL, qui peuvent effacer ou réécrire l'affichage.
   return [...cmd].some((c) => {
     const n = c.codePointAt(0) ?? 0;
-    return (n >= 0x200b && n <= 0x200f) || (n >= 0x202a && n <= 0x202e) || (n >= 0x2060 && n <= 0x2069) || n === 0xfeff;
+    return (
+      (n < 0x20 && n !== 0x09 && n !== 0x0a && n !== 0x0d) ||
+      n === 0x7f ||
+      n === 0x00ad ||
+      n === 0x061c ||
+      n === 0x115f ||
+      n === 0x1160 ||
+      n === 0x3164 ||
+      n === 0xffa0 ||
+      (n >= 0x200b && n <= 0x200f) ||
+      (n >= 0x202a && n <= 0x202e) ||
+      (n >= 0x2060 && n <= 0x2069) ||
+      n === 0xfeff
+    );
   });
 }
 
