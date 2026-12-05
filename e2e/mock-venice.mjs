@@ -6,6 +6,11 @@ import { attestation, decrypt, enclavePubHex, encryptFor } from "./enclave.mjs";
 
 /** Requêtes reçues, pour les vérifications des tests. */
 export const requests = [];
+/**
+ * Réponses lentes (« LENT n ») : début et fin de chaque flux, et `aborted` si le client a coupé
+ * la connexion (arrêt demandé), pour vérifier l'ordre des exécutions (file d'attente).
+ */
+export const slowStreams = [];
 /** Générations vidéo/audio en cours : nombre de consultations par modèle. */
 const jobs = new Map();
 
@@ -131,6 +136,15 @@ function script(req) {
   if (last.role === "tool") {
     return { content: `Outil terminé. Résultat : ${text(last.content).slice(0, 200)}` };
   }
+  // « LENT n étiquette » : réponse diffusée en n secondes (exécutions en arrière-plan, file d'attente).
+  const slow = ask.match(/LENT (\d+)\s*(.*)/);
+  if (slow) {
+    const label = slow[2].trim();
+    return {
+      slow: { label, ms: Number(slow[1]) * 1000 },
+      content: `Début de la réponse lente (${label}). ${"Le flux continue pendant ce temps. ".repeat(4)}Fin de la réponse lente : ${label} clémentine.`,
+    };
+  }
   const run = ask.match(/EXÉCUTE (.+)/);
   if (run) return { toolCalls: [{ name: "run_command", arguments: { command: run[1] } }] };
   const suspect = ask.match(/SUSPECTE (\w+)/);
@@ -199,6 +213,34 @@ function sse(res, chunks) {
   res.end("data: [DONE]\n\n");
 }
 
+/** Flux SSE étalé sur `ms` millisecondes ; s'interrompt si le client coupe la connexion. */
+function sseSlow(res, chunks, { label, ms }) {
+  const entry = { label, start: Date.now(), end: 0, aborted: false };
+  slowStreams.push(entry);
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  const delay = ms / Math.max(1, chunks.length);
+  let i = 0;
+  let timer;
+  res.on("close", () => {
+    clearTimeout(timer);
+    if (!entry.end) {
+      entry.end = Date.now();
+      entry.aborted = true;
+    }
+  });
+  const next = () => {
+    if (res.destroyed) return;
+    if (i < chunks.length) {
+      res.write(`data: ${JSON.stringify(chunks[i++])}\n\n`);
+      timer = setTimeout(next, delay);
+      return;
+    }
+    entry.end = Date.now();
+    res.end("data: [DONE]\n\n");
+  };
+  next();
+}
+
 function chat(req, res) {
   const out = script(req);
   // Comme Venice : part de l'entrée servie depuis le cache de contexte.
@@ -217,13 +259,15 @@ function chat(req, res) {
   }
   const parts = out.content.match(/.{1,16}/gsu) ?? [""];
   const head = out.citations ? [{ choices: [], venice_parameters: { web_search_citations: out.citations } }] : [];
-  sse(res, [
+  const chunks = [
     ...head,
     ...parts.map((p) => ({ choices: [{ index: 0, delta: { content: p }, finish_reason: null }] })),
     { choices: [{ index: 0, delta: { content: "" }, finish_reason: "stop" }] },
     // Venice (comme OpenAI) envoie la consommation dans un dernier morceau sans choix.
     { choices: [], usage },
-  ]);
+  ];
+  if (out.slow) return sseSlow(res, chunks, out.slow);
+  sse(res, chunks);
 }
 
 const modelJson = (m) => ({
