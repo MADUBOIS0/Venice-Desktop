@@ -169,9 +169,10 @@ fn expand_home(p: &str) -> PathBuf {
     }
 }
 
-/// Dossier court pour les sockets ControlMaster (limite de ~104 caractères sous macOS).
+/// Dossier court pour les sockets ControlMaster (limite de ~104 caractères sous macOS) et celle
+/// du relais askpass : fermé aux autres comptes.
 #[cfg(unix)]
-fn control_dir() -> Option<PathBuf> {
+pub(crate) fn control_dir() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
     private_dir(PathBuf::from(format!("/tmp/md-ssh-{uid}")), uid)
 }
