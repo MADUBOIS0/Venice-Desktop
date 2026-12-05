@@ -86,7 +86,7 @@ export async function speak(id: string, markdown: string) {
       await new Promise<void>((resolve, reject) => {
         me.audio!.onended = () => resolve();
         me.audio!.onpause = () => resolve();
-        me.audio!.onerror = () => reject(new Error("lecture audio impossible"));
+        me.audio!.onerror = () => reject(new Error(t("audioPlayError")));
         me.audio!.play().catch(reject);
       });
       URL.revokeObjectURL(url);

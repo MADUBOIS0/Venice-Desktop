@@ -47,7 +47,7 @@ grid.addEventListener("click", (e) => {
 
 export async function openGallery() {
   dlg.showModal();
-  grid.innerHTML = '<p class="muted small">Chargement…</p>';
+  grid.innerHTML = `<p class="muted small">${t("loading")}</p>`;
   try {
     items = await api.listGallery();
     render();

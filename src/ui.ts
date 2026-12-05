@@ -1,7 +1,7 @@
 // Utilitaires d'interface : notifications, thème, presse-papiers, icônes et liste des modèles.
 import { api, type ModelInfo, type Settings } from "./api";
 import { escapeHtml } from "./markdown";
-import { modelPricing } from "./usage";
+import { fmtUsd, modelPricing } from "./usage";
 import { defaultModelFor, el, errMsg, state } from "./state";
 import { locale, t } from "./i18n";
 
@@ -100,6 +100,15 @@ export function modelLabel(m: ModelInfo): string {
   return `${m.name || m.id}${tags.length ? ` · ${tags.join(" · ")}` : ""}`;
 }
 
+/** Tarif publié : toutes les décimales utiles, symbole placé selon la langue. */
+const usd = (n: number) => fmtUsd(n, 6);
+
+/** État d'un serveur MCP (démarrage, connecté…), traduit au moment de l'affichage. */
+export function mcpStateLabel(s: string): string {
+  const key = ({ starting: "stateStarting", ready: "stateReady", error: "stateError", disabled: "stateDisabled" } as Record<string, string>)[s];
+  return key ? t(key) : s;
+}
+
 export function modelTitle(m: ModelInfo | undefined): string {
   if (!m) return t("model");
   const lines = [
@@ -111,10 +120,10 @@ export function modelTitle(m: ModelInfo | undefined): string {
         : "",
     m.e2ee ? t("e2eeModelDesc") : "",
     m.maxContextLength ? `${t("contextLabel")} ${m.maxContextLength.toLocaleString(locale())} ${t("tokensWord")}` : "",
-    m.price ? `${t("rateLabel")} ${m.price[0]} $ / ${m.price[1]} $ ${t("perMillionTokens")}` : "",
-    m.pricing?.cacheInput != null ? `${t("cacheInputLabel")} ${m.pricing.cacheInput} $ ${t("perMillionTokens")}` : "",
-    m.pricing?.extended ? `${t("beyondLabel")} ${m.pricing.extended.threshold.toLocaleString(locale())} ${t("inputTokensShort")} : ${m.pricing.extended.input} $ / ${m.pricing.extended.output} $` : "",
-    m.imagePrice ? `${t("rateLabel")} ${m.imagePrice} $ ${t("perImage")}` : "",
+    m.price ? `${t("rateLabel")} ${usd(m.price[0])} / ${usd(m.price[1])} ${t("perMillionTokens")}` : "",
+    m.pricing?.cacheInput != null ? `${t("cacheInputLabel")} ${usd(m.pricing.cacheInput)} ${t("perMillionTokens")}` : "",
+    m.pricing?.extended ? `${t("beyondLabel")} ${m.pricing.extended.threshold.toLocaleString(locale())} ${t("inputTokensShort")} ${usd(m.pricing.extended.input)} / ${usd(m.pricing.extended.output)}` : "",
+    m.imagePrice ? `${t("rateLabel")} ${usd(m.imagePrice)} ${t("perImage")}` : "",
     m.description ?? "",
   ];
   return lines.filter(Boolean).join("\n");
