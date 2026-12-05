@@ -28,7 +28,13 @@ const f = {
 
 const usesPassword = () => f.auth().value === "password";
 
-const errMsg = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
+/** Erreurs codées du backend (`OPENSSH_OLD:<version>:<message>`) : message traduit. */
+const sshError = (msg: string) => {
+  const m = /^OPENSSH_OLD:([^:]*):/.exec(msg);
+  return m ? t("sshOldOpenSshBastion", { version: m[1] || "?" }) : msg;
+};
+
+const errMsg = (e: unknown) => sshError(typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
 
 export const sshHosts = () => hosts;
 
@@ -145,7 +151,7 @@ async function connect() {
       });
       return;
     }
-    if (!res.ok) return showResult(escapeHtml(res.error ?? t("connectionFailed")), "error");
+    if (!res.ok) return showResult(escapeHtml(res.error ? sshError(res.error) : t("connectionFailed")), "error");
     // Connexion réussie : on enregistre le serveur (avec le système détecté).
     const saved = await api.sshSaveHost({ ...host, system: res.system });
     await storePassword(saved, typed).catch((e) => notify(`${t("passwordNotSaved")} ${errMsg(e)}`, true));

@@ -283,6 +283,68 @@ async fn ensure_master(h: &SshHost) -> R<bool> {
 /// Temps laissé pour s'authentifier (saisie d'un mot de passe ou d'un code 2FA).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(200);
 
+/// Préfixe de l'erreur « OpenSSH trop ancien pour un mot de passe via un rebond » :
+/// `OPENSSH_OLD:<version>:<message>`, traduit par l'interface.
+pub const OPENSSH_OLD: &str = "OPENSSH_OLD:";
+
+/// Version (majeure, mineure) du client OpenSSH, d'après `ssh -V` : « OpenSSH_9.2p1 … »,
+/// « OpenSSH_for_Windows_8.1p1 … ».
+fn parse_openssh_version(s: &str) -> Option<(u32, u32)> {
+    let rest = &s[s.find("OpenSSH_")? + "OpenSSH_".len()..];
+    let rest = rest.strip_prefix("for_Windows_").unwrap_or(rest);
+    let (major, rest) = rest.split_once('.')?;
+    let minor: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Version du client OpenSSH du système (une fois par lancement) ; None si inconnue.
+async fn openssh_version() -> Option<(u32, u32)> {
+    static VERSION: tokio::sync::OnceCell<Option<(u32, u32)>> = tokio::sync::OnceCell::const_new();
+    *VERSION
+        .get_or_init(|| async {
+            let mut cmd = tokio::process::Command::new(exe("ssh"));
+            cmd.arg("-V").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            let out = cmd.output().await.ok()?;
+            parse_openssh_version(&String::from_utf8_lossy(&out.stderr)).or_else(|| parse_openssh_version(&String::from_utf8_lossy(&out.stdout)))
+        })
+        .await
+}
+
+/// Authentification par mot de passe à travers un rebond (ProxyJump, ProxyCommand) : le ssh du
+/// rebond hérite de `SSH_ASKPASS`, ses invites arrivent donc à l'application. Avant OpenSSH 8.4,
+/// les invites keyboard-interactive ne sont pas préfixées par « (user@hôte) » : un rebond peut
+/// afficher « admin@cible's password: » et recevoir le mot de passe de la cible, et
+/// `SSH_ASKPASS_REQUIRE` n'existe pas (une invite peut partir vers le terminal). Refus d'office
+/// (version inconnue comprise) ; sans rebond, toutes les invites viennent du serveur attendu.
+fn check_askpass_support(version: Option<(u32, u32)>, proxied: bool) -> R<()> {
+    if !proxied || version.is_some_and(|v| v >= (8, 4)) {
+        return Ok(());
+    }
+    let v = version.map(|(a, b)| format!("{a}.{b}")).unwrap_or_default();
+    Err(format!(
+        "{OPENSSH_OLD}{v}:Client OpenSSH {} : l'authentification par mot de passe à travers un rebond (ProxyJump, ProxyCommand) \
+         exige OpenSSH 8.4 ou plus récent, sans quoi les invites du rebond ne se distinguent pas de celles du serveur. \
+         Mettez à jour OpenSSH ou utilisez une clé.",
+        if v.is_empty() { "de version inconnue".to_string() } else { v.clone() }
+    ))
+}
+
+/// Hôte à mot de passe : refuse les configurations où l'askpass ne peut pas être sûr.
+async fn ensure_askpass_safe(h: &SshHost) -> R<()> {
+    if !h.uses_password() {
+        return Ok(());
+    }
+    remember_hostname(h).await;
+    // Configuration effective inconnue (`ssh -G` en échec) : rebond possible.
+    let proxied = resolved(h).is_none_or(|e| e.proxied);
+    if !proxied {
+        return Ok(());
+    }
+    check_askpass_support(openssh_version().await, proxied)
+}
+
 /// Traduit les erreurs de connexion d'OpenSSH en messages clairs.
 fn connection_error(stderr: &str, password: bool) -> Option<String> {
     let s = stderr.to_lowercase();
@@ -318,9 +380,8 @@ pub async fn exec(h: &SshHost, script: &str, stdin: Option<Vec<u8>>, timeout: Du
     if script.contains('\0') {
         return Err("Caractère NUL interdit dans une commande ou un chemin distant".into());
     }
-    if h.uses_password() {
-        remember_hostname(h).await;
-    }
+    // Mot de passe : configuration effective mémorisée (invites attendues), rebond vérifié.
+    ensure_askpass_safe(h).await?;
     // Mot de passe sans connexion réutilisable (Windows) : chaque commande s'authentifie.
     let timeout = if h.uses_password() && !ensure_master(h).await? { timeout + AUTH_TIMEOUT } else { timeout };
     // $$ est le PID du shell qui exécute le script, chef de session côté sshd :
@@ -477,6 +538,8 @@ struct Effective {
     user: Option<String>,
     /// `HostKeyAlias` : OpenSSH l'affiche à la place du nom d'hôte dans ses invites.
     host_key_alias: Option<String>,
+    /// Connexion par un rebond (`ProxyJump` ou `ProxyCommand`).
+    proxied: bool,
 }
 
 /// Configurations effectives déjà résolues, par hôte.
@@ -533,14 +596,23 @@ async fn resolve(h: &SshHost) -> R<Effective> {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     let out = cmd.output().await.map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut e = parse_effective(&String::from_utf8_lossy(&out.stdout), &h.host);
+    // Configuration illisible : un rebond n'est pas exclu.
+    e.proxied |= !out.status.success();
+    Ok(e)
+}
+
+/// Sortie de `ssh -G` (une option par ligne, noms en minuscules).
+fn parse_effective(text: &str, host: &str) -> Effective {
     let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
-    Ok(Effective {
-        hostname: get("hostname ").unwrap_or_else(|| h.host.clone()),
+    let set = |k: &str| get(k).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+    Effective {
+        hostname: get("hostname ").unwrap_or_else(|| host.to_string()),
         port: get("port ").and_then(|p| p.parse().ok()).unwrap_or(22),
         user: get("user ").filter(|u| !u.is_empty()),
         host_key_alias: get("hostkeyalias ").filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("none")),
-    })
+        proxied: set("proxyjump ") || set("proxycommand "),
+    }
 }
 
 /// Clés publiques de l'hôte (format known_hosts) et leurs empreintes SHA256.
@@ -578,6 +650,7 @@ pub async fn trust(h: &SshHost) -> R<()> {
     let (lines, _) = scan(h).await.unwrap_or_default();
     if lines.is_empty() {
         // Rebond (ProxyJump…) : ssh-keyscan ne passe pas, on laisse ssh enregistrer la clé.
+        ensure_askpass_safe(h).await?;
         let mut cmd = base_command(h, &["-o", "StrictHostKeyChecking=accept-new"]);
         cmd.arg("--").arg(&h.host).arg("true").stdin(Stdio::null());
         let out = cmd.output().await.map_err(|e| e.to_string())?;
@@ -703,7 +776,7 @@ mod tests {
         assert_eq!(identity(&h, None), (vec!["srv".to_string()], Some("admin".to_string())));
         let h = SshHost { host: "prod".into(), user: Some("Deploy".into()), ..Default::default() };
         assert_eq!(identity(&h, None), (vec!["prod".to_string()], Some("deploy".to_string())));
-        let e = Effective { hostname: "10.0.0.5".into(), port: 22, user: Some("root".into()), host_key_alias: Some("prod-key".into()) };
+        let e = Effective { hostname: "10.0.0.5".into(), port: 22, user: Some("root".into()), host_key_alias: Some("prod-key".into()), proxied: false };
         let (hosts, user) = identity(&h, Some(&e));
         assert_eq!(hosts, ["10.0.0.5", "prod", "prod-key"]);
         assert_eq!(user.as_deref(), Some("root"));
@@ -722,6 +795,43 @@ mod tests {
         note_truncation(&mut err, true, false);
         assert!(err.starts_with("oups\n[… sortie standard tronquée"), "{err}");
         assert!(!err.contains("sortie d'erreur"));
+    }
+
+    #[test]
+    fn openssh_versions_are_parsed() {
+        assert_eq!(parse_openssh_version("OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15 3 Sep 2024"), Some((9, 2)));
+        assert_eq!(parse_openssh_version("OpenSSH_for_Windows_8.1p1, LibreSSL 3.0.2"), Some((8, 1)));
+        assert_eq!(parse_openssh_version("OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2"), Some((9, 5)));
+        assert_eq!(parse_openssh_version("OpenSSH_10.0p2 Ubuntu-5"), Some((10, 0)));
+        assert_eq!(parse_openssh_version("OpenSSH_8.4, LibreSSL 3.3.6"), Some((8, 4)));
+        assert_eq!(parse_openssh_version("ssh: illegal option -- V"), None);
+        assert_eq!(parse_openssh_version("OpenSSH_x.y"), None);
+    }
+
+    /// OpenSSH < 8.4 (ou inconnu) + rebond + mot de passe : refus d'office, message traduisible.
+    #[test]
+    fn old_openssh_with_a_bastion_fails_closed() {
+        for v in [Some((8, 4)), Some((9, 2)), Some((10, 0))] {
+            assert!(check_askpass_support(v, true).is_ok(), "{v:?}");
+        }
+        for v in [Some((8, 3)), Some((8, 1)), Some((7, 9)), None] {
+            assert!(check_askpass_support(v, false).is_ok(), "sans rebond : {v:?}");
+            let e = check_askpass_support(v, true).unwrap_err();
+            assert!(e.starts_with(OPENSSH_OLD) && e.contains("8.4") && e.contains("clé"), "{e}");
+        }
+        assert!(check_askpass_support(Some((8, 1)), true).unwrap_err().starts_with("OPENSSH_OLD:8.1:"));
+        assert!(check_askpass_support(None, true).unwrap_err().starts_with("OPENSSH_OLD::"));
+    }
+
+    #[test]
+    fn bastions_are_detected_in_effective_config() {
+        let base = "user admin\nhostname 10.0.0.5\nport 22\nhostkeyalias none\n";
+        let e = parse_effective(base, "prod");
+        assert!(!e.proxied && e.host_key_alias.is_none() && e.user.as_deref() == Some("admin"));
+        assert!(!parse_effective(&format!("{base}proxycommand none\n"), "prod").proxied);
+        assert!(parse_effective(&format!("{base}proxyjump bastion.example.org\n"), "prod").proxied);
+        assert!(parse_effective(&format!("{base}proxycommand ssh -W %h:%p bastion\n"), "prod").proxied);
+        assert_eq!(parse_effective("", "prod").hostname, "prod");
     }
 
     #[test]
