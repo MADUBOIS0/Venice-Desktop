@@ -321,7 +321,7 @@ fn media_dir(app: &AppHandle) -> R<PathBuf> {
 /// Média généré (vidéo, musique) : fichier à part, chiffré comme les conversations.
 pub fn save_media(app: &AppHandle, bytes: &[u8]) -> R<String> {
     // Verrou global : pas d'écriture concurrente avec reseal_all (activation du chiffrement).
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let id = uuid::Uuid::new_v4().simple().to_string();
     write_secret(&media_dir(app)?.join(format!("{id}.bin")), bytes)?;
     Ok(id)
@@ -512,13 +512,40 @@ fn storage_dirs(app: &AppHandle) -> R<Vec<PathBuf>> {
 /// temporaires abandonnés. Renvoie le nombre de fichiers convertis.
 pub fn reseal_all(app: &AppHandle) -> R<usize> {
     let _lock = lock_storage();
+    // Conversion complète ci-dessous : une demande de rechiffrement en attente est soldée.
+    crate::vault::take_reseal_pending();
+    reseal_locked(app)
+}
+
+/// `reseal_all`, verrou du stockage déjà tenu.
+fn reseal_locked(app: &AppHandle) -> R<usize> {
     let removed = remove_orphan_temps(&storage_dirs(app)?, ORPHAN_TEMP_AGE);
     if removed > 0 {
         eprintln!("stockage : {removed} fichier(s) temporaire(s) abandonné(s) supprimé(s)");
     }
-    let want = crate::vault::enabled();
+    reseal_paths(secret_files(app)?, crate::vault::enabled())
+}
+
+/// Verrou du stockage pour une opération sur les données. Si la clé est devenue disponible après
+/// le démarrage (trousseau déverrouillé plus tard, voir `vault::encode`), les fichiers restés en
+/// clair sont d'abord chiffrés, sans attendre le prochain lancement. Échec : affiché dans les
+/// réglages (comme au démarrage), l'opération demandée a lieu quand même.
+fn lock_storage_for(app: &AppHandle) -> std::sync::MutexGuard<'static, ()> {
+    let guard = lock_storage();
+    if crate::vault::take_reseal_pending() {
+        match reseal_locked(app) {
+            Ok(n) if n > 0 => eprintln!("chiffrement : {n} fichier(s) converti(s)"),
+            Ok(_) => {}
+            Err(e) => *crate::vault::LAST_ERROR.lock().unwrap() = Some(e),
+        }
+    }
+    guard
+}
+
+/// Convertit `paths` vers l'état voulu (chiffré si `want`). Renvoie le nombre de fichiers convertis.
+fn reseal_paths(paths: Vec<PathBuf>, want: bool) -> R<usize> {
     let mut n = 0;
-    for p in secret_files(app)? {
+    for p in paths {
         let raw = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if crate::vault::is_sealed(&raw) == want {
             continue;
@@ -596,7 +623,7 @@ fn read_index(app: &AppHandle) -> R<Vec<ConversationSummary>> {
 }
 
 pub fn list_conversations(app: &AppHandle) -> R<Vec<ConversationSummary>> {
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let mut idx = read_index(app)?;
     idx.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     Ok(idx)
@@ -648,7 +675,7 @@ pub fn gallery(app: &AppHandle) -> R<Vec<GalleryItem>> {
 
 pub fn save_conversation(app: &AppHandle, c: &Conversation) -> R<()> {
     check_id(&c.id)?;
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     // Index lu d'abord : s'il est illisible (clé absente), rien n'est écrit.
     let mut idx = read_index(app)?;
     write_secret_json(&conv_dir(app)?.join(format!("{}.json", c.id)), c)?;
@@ -692,7 +719,7 @@ pub fn search_conversations(app: &AppHandle, query: &str) -> R<Vec<SearchHit>> {
 
 pub fn delete_conversation(app: &AppHandle, id: &str) -> R<()> {
     check_id(id)?;
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let path = conv_dir(app)?.join(format!("{id}.json"));
     if path.exists() {
         // Médias de la conversation (vidéos, musiques) supprimés avec elle.
@@ -732,7 +759,7 @@ pub fn load_workspaces(app: &AppHandle) -> Vec<String> {
 }
 
 pub fn add_workspace(app: &AppHandle, path: &str) -> R<Vec<String>> {
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let path = &crate::workspace::normalize_workspace(path);
     let mut list = load_workspaces(app);
     list.retain(|p| p != path);
@@ -743,7 +770,7 @@ pub fn add_workspace(app: &AppHandle, path: &str) -> R<Vec<String>> {
 }
 
 pub fn remove_workspace(app: &AppHandle, path: &str) -> R<Vec<String>> {
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let path = &crate::workspace::normalize_workspace(path);
     let mut list = load_workspaces(app);
     list.retain(|p| p != path);
@@ -769,7 +796,7 @@ pub fn load_usage(app: &AppHandle) -> UsageLog {
 }
 
 pub fn record_usage(app: &AppHandle, day: &str, model: &str, counts: [u64; 4]) -> R<()> {
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let [prompt, completion, cached, cache_write] = counts;
     let mut log = load_usage(app);
     let e = log.entry(day.to_owned()).or_default().entry(model.to_owned()).or_default();
@@ -839,13 +866,13 @@ pub fn save_project(app: &AppHandle, p: &Project) -> R<()> {
     if size > MAX_PROJECT_CHARS {
         return Err(format!("Projet trop volumineux ({size} caractères, max {MAX_PROJECT_CHARS})"));
     }
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     write_secret_json(&projects_dir(app)?.join(format!("{}.json", p.id)), p)
 }
 
 pub fn delete_project(app: &AppHandle, id: &str) -> R<()> {
     check_id(id)?;
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     for ext in ["json", "emb"] {
         let path = projects_dir(app)?.join(format!("{id}.{ext}"));
         if path.exists() {
@@ -1068,7 +1095,7 @@ fn disable_restored_mcp(bytes: &[u8]) -> Option<Vec<u8>> {
 pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_settings: bool) -> R<ImportReport> {
     // Conversations, index et journal de consommation réécrits : sérialisé avec les agents en cours.
     // Rien de ce qui suit ne reprend le verrou (load_settings, write_secret, write_atomic).
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     let mut report = ImportReport::default();
     let local = load_settings(app)?;
     for (rel, bytes) in entries {
@@ -1112,7 +1139,7 @@ pub fn load_embeddings(app: &AppHandle, id: &str) -> Option<Vec<u8>> {
 
 pub fn save_embeddings(app: &AppHandle, id: &str, bytes: &[u8]) -> R<()> {
     check_id(id)?;
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     write_secret(&projects_dir(app)?.join(format!("{id}.emb")), bytes)
 }
 
@@ -1145,7 +1172,7 @@ pub fn load_mcp_config(app: &AppHandle) -> String {
 }
 
 pub fn save_mcp_config(app: &AppHandle, text: &str) -> R<()> {
-    let _lock = lock_storage();
+    let _lock = lock_storage_for(app);
     write_secret(&mcp_path(app)?, text.as_bytes())
 }
 
@@ -1678,6 +1705,44 @@ mod tests {
             let out = disable_restored_mcp(odd).unwrap();
             assert!(crate::mcp::parse_config(std::str::from_utf8(&out).unwrap()).is_err());
         }
+    }
+
+    /// N5 (b) : clé obtenue après le démarrage. Même enchaînement que `lock_storage_for` : la
+    /// première écriture chiffrée demande un rechiffrement, qui convertit les fichiers restés en clair.
+    #[test]
+    fn plaintext_files_are_resealed_once_the_key_arrives() {
+        let _g = crate::vault::TEST_STATE.lock().unwrap_or_else(|p| p.into_inner());
+        crate::vault::test_reset();
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-reseal-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let k = [4u8; 32];
+        let plain = dir.join("a.json");
+        let sealed = dir.join("b.json");
+        fs::write(&plain, b"{\"title\":\"en clair\"}").unwrap();
+        fs::write(&sealed, crate::vault::seal(b"{\"title\":\"chiffre\"}", &k).unwrap()).unwrap();
+        let paths = || vec![plain.clone(), sealed.clone()];
+        // Démarrage, trousseau verrouillé : chiffrement exigé mais inactif, rien à faire.
+        crate::vault::set_required(true, false);
+        assert!(!crate::vault::take_reseal_pending());
+        // Trousseau déverrouillé : une écriture (ici celle d'une conversation) obtient la clé.
+        crate::vault::test_set_key(Some(k), false);
+        write_secret(&dir.join("c.json"), b"{}").unwrap();
+        assert!(crate::vault::take_reseal_pending());
+        assert_eq!(reseal_paths(paths(), crate::vault::enabled()).unwrap(), 1);
+        for p in [&plain, &sealed] {
+            assert!(is_sealed_file(p), "{}", p.display());
+        }
+        assert_eq!(read_secret(&plain).unwrap(), b"{\"title\":\"en clair\"}");
+        assert_eq!(read_secret(&sealed).unwrap(), b"{\"title\":\"chiffre\"}");
+        // Déjà fait : plus rien à convertir, aucune nouvelle demande.
+        assert!(!crate::vault::take_reseal_pending());
+        assert_eq!(reseal_paths(paths(), true).unwrap(), 0);
+        // Chiffrement désactivé par l'utilisateur : les fichiers repassent en clair (comme avant).
+        crate::vault::test_set_key(Some(k), false);
+        crate::vault::set_required(false, false);
+        assert_eq!(reseal_paths(paths(), false).unwrap(), 2);
+        assert_eq!(fs::read(&plain).unwrap(), b"{\"title\":\"en clair\"}");
+        crate::vault::test_reset();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
