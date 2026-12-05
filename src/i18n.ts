@@ -461,6 +461,7 @@ const DICT: Record<string, Entry> = {
   passwordWord: { fr: "Mot de passe", en: "Password" },
   passwordPlaceholder: { fr: "vide : demandé à chaque connexion", en: "empty: asked on each connection" },
   saveInKeychain: { fr: "Enregistrer dans le trousseau du système", en: "Save in the system keychain" },
+  sshOldOpenSshBastion: { fr: "Client OpenSSH {version} trop ancien : l'authentification par mot de passe à travers un rebond (ProxyJump, ProxyCommand) exige OpenSSH 8.4 ou plus récent, sans quoi les invites du rebond ne se distinguent pas de celles du serveur. Mettez à jour OpenSSH ou utilisez une clé.", en: "OpenSSH client {version} is too old: password authentication through a jump host (ProxyJump, ProxyCommand) requires OpenSSH 8.4 or later, otherwise the jump host's prompts cannot be told apart from the server's. Update OpenSSH or use a key." },
   sshUsesOpenSSH: { fr: "Utilise le client OpenSSH du système : vos alias, ProxyJump et clés de ~/.ssh/config s'appliquent. Par mot de passe, les codes 2FA sont demandés à la connexion, puis la connexion est réutilisée 10 min (sauf sous Windows, où chaque commande s'authentifie).", en: "Uses the system OpenSSH client: your aliases, ProxyJump and keys from ~/.ssh/config apply. With a password, 2FA codes are asked on connection, then the connection is reused for 10 min (except on Windows, where every command authenticates)." },
   deleteWord: { fr: "Supprimer", en: "Delete" },
   connect: { fr: "Se connecter", en: "Connect" },
