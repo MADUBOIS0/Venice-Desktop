@@ -466,7 +466,7 @@ impl Conn {
                 }
                 out.push((name.to_owned(), desc, schema));
                 // Plafond vérifié à chaque outil : une seule page peut en contenir des
-                // centaines de milliers (et `assign_names` est quadratique).
+                // centaines de milliers (nommées ensuite sous le verrou des serveurs).
                 if out.len() >= MAX_TOOLS {
                     return Ok(out);
                 }
@@ -605,16 +605,32 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 
-/// Nom de fonction valide pour l'API (`^[a-zA-Z0-9_-]{1,64}$`), unique.
-fn exposed_name(server: &str, tool: &str, taken: &[String]) -> String {
-    let base: String = format!("mcp_{}_{}", sanitize(server), sanitize(tool)).chars().take(60).collect();
-    let mut name = base.clone();
-    let mut i = 2;
-    while taken.contains(&name) {
-        name = format!("{base}{i}");
-        i += 1;
+/// Attribution des noms exposés à l'API (`^[a-zA-Z0-9_-]{1,64}$`), uniques.
+///
+/// Schéma : `mcp_<serveur>_<outil>` tronqué à 60 caractères, puis en cas de collision
+/// `<base>2`, `<base>3`… (premier candidat libre). Coût linéaire : les noms pris sont dans un
+/// `HashSet`, et chaque base reprend au dernier suffixe essayé. Comme l'ensemble des noms pris
+/// ne fait que grandir, les candidats déjà écartés le restent : le résultat est identique à
+/// une recherche depuis le début.
+#[derive(Default)]
+struct NameAllocator {
+    taken: HashSet<String>,
+    /// Prochain suffixe à essayer par base (1 = la base elle-même).
+    next: HashMap<String, usize>,
+}
+
+impl NameAllocator {
+    fn exposed_name(&mut self, server: &str, tool: &str) -> String {
+        let base: String = format!("mcp_{}_{}", sanitize(server), sanitize(tool)).chars().take(60).collect();
+        let i = self.next.entry(base.clone()).or_insert(1);
+        loop {
+            let name = if *i == 1 { base.clone() } else { format!("{base}{i}") };
+            *i += 1;
+            if self.taken.insert(name.clone()) {
+                return name;
+            }
+        }
     }
-    name
 }
 
 fn result_to_text(res: &Value) -> (String, bool) {
@@ -693,11 +709,10 @@ impl McpManager {
 
     fn assign_names(&self) {
         let servers = self.servers.lock().unwrap();
-        let mut taken = Vec::new();
+        let mut names = NameAllocator::default();
         for s in servers.iter() {
             for t in s.tools.lock().unwrap().iter_mut() {
-                t.exposed = exposed_name(&s.name, &t.name, &taken);
-                taken.push(t.exposed.clone());
+                t.exposed = names.exposed_name(&s.name, &t.name);
             }
         }
     }
@@ -800,11 +815,77 @@ mod tests {
 
     #[test]
     fn exposed_names_are_valid_and_unique() {
-        let a = exposed_name("my server", "read.file", &[]);
+        let mut names = NameAllocator::default();
+        let a = names.exposed_name("my server", "read.file");
         assert_eq!(a, "mcp_my_server_read_file");
-        let b = exposed_name("my server", "read.file", std::slice::from_ref(&a));
-        assert_ne!(a, b);
-        assert!(exposed_name(&"x".repeat(100), "t", &[]).len() <= 64);
+        let b = names.exposed_name("my server", "read.file");
+        assert_eq!(b, "mcp_my_server_read_file2");
+        assert!(names.exposed_name(&"x".repeat(100), "t").len() <= 64);
+    }
+
+    /// Ancienne attribution (quadratique), conservée comme référence du schéma de nommage.
+    fn reference_names(tools: &[(&str, &str)]) -> Vec<String> {
+        let mut taken: Vec<String> = Vec::new();
+        for (server, tool) in tools {
+            let base: String = format!("mcp_{}_{}", sanitize(server), sanitize(tool)).chars().take(60).collect();
+            let mut name = base.clone();
+            let mut i = 2;
+            while taken.contains(&name) {
+                name = format!("{base}{i}");
+                i += 1;
+            }
+            taken.push(name);
+        }
+        taken
+    }
+
+    fn allocated_names(tools: &[(&str, &str)]) -> Vec<String> {
+        let mut names = NameAllocator::default();
+        tools.iter().map(|(s, t)| names.exposed_name(s, t)).collect()
+    }
+
+    #[test]
+    fn name_allocation_matches_reference_on_collisions() {
+        let long = "y".repeat(80);
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            // Doublons simples.
+            vec![("s", "t"), ("s", "t"), ("s", "t")],
+            // Nom littéral déjà suffixé, avant et après les doublons.
+            vec![("s", "t2"), ("s", "t"), ("s", "t"), ("s", "t"), ("s", "t3")],
+            vec![("s", "t"), ("s", "t"), ("s", "t2"), ("s", "t"), ("s", "t22"), ("s", "t2")],
+            // Chevauchement entre bases : « t1 » + « 2 » = « t12 » = « t » + « 12 ».
+            vec![("s", "t1"), ("s", "t1"), ("s", "t12"), ("s", "t")]
+                .into_iter()
+                .chain(std::iter::repeat_n(("s", "t"), 12))
+                .chain([("s", "t1"), ("s", "t12")])
+                .collect(),
+            // Assainissement : caractères différents, même nom exposé.
+            vec![("my server", "read.file"), ("my_server", "read_file"), ("my-server", "read file"), ("my server", "read.file")],
+            // Troncature à 60 caractères : bases identiques au-delà.
+            vec![(long.as_str(), "a"), (long.as_str(), "b"), (long.as_str(), "a"), ("s", "t")],
+        ];
+        for tools in &cases {
+            let got = allocated_names(tools);
+            assert_eq!(got, reference_names(tools), "{tools:?}");
+            assert_eq!(got.iter().collect::<HashSet<_>>().len(), got.len());
+            assert!(got.iter().all(|n| (1..=64).contains(&n.len())));
+        }
+        assert_eq!(allocated_names(&[("s", "t"), ("s", "t"), ("s", "t")]), ["mcp_s_t", "mcp_s_t2", "mcp_s_t3"]);
+    }
+
+    #[test]
+    fn name_allocation_is_linear_for_identical_tools() {
+        // MAX_TOOLS outils au même nom : même suite que la référence (base, base2, base3…),
+        // obtenue sans délai (l'ancienne version prenait ~1,2 s en debug sous le verrou).
+        let tools: Vec<(&str, &str)> = std::iter::repeat_n(("s", "t"), MAX_TOOLS).collect();
+        let start = std::time::Instant::now();
+        let got = allocated_names(&tools);
+        let elapsed = start.elapsed();
+        assert_eq!(got[0], "mcp_s_t");
+        for (k, name) in got.iter().enumerate().skip(1) {
+            assert_eq!(*name, format!("mcp_s_t{}", k + 1));
+        }
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
     }
 
     fn parse_sse(body: &[u8], id: u64) -> Option<Value> {
