@@ -53,13 +53,22 @@ const UNIX_PREFIX: &str = "unix:";
 type R<T> = Result<T, String>;
 
 struct Server {
-    app: AppHandle,
     token: String,
     /// Adresse du relais (`unix:<chemin>` ou `127.0.0.1:<port>`), vide s'il n'écoute pas.
     addr: Mutex<String>,
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
+
+/// Affiche une invite dans l'interface (événement `ssh-prompt`) ; false si impossible.
+type Emit = Box<dyn Fn(PromptEvent) -> bool + Send + Sync>;
+
+/// Enregistré par `start`. Le relais (`listen`, `handle`, `answer`) ne référence jamais
+/// `AppHandle` : `env_for` est appelé par chaque commande ssh, donc atteignable depuis les
+/// tests, et l'exécutable de test Windows n'entraîne ainsi pas le moteur Tauri (wry, tao),
+/// dont les imports (TaskDialogIndirect de comctl32 v6, sans manifeste dans un exécutable de
+/// test) font échouer le chargement : STATUS_ENTRYPOINT_NOT_FOUND avant même `main`.
+static EMIT: OnceLock<Emit> = OnceLock::new();
 
 /// Une connexion ssh en cours d'authentification.
 struct Session {
@@ -155,17 +164,17 @@ fn is_password_prompt(prompt: &str) -> bool {
 
 /// Démarre le relais local (au lancement de l'application).
 pub fn start(app: AppHandle) {
+    let _ = EMIT.set(Box::new(move |event| app.emit("ssh-prompt", event).is_ok()));
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let addr = listen(&app).unwrap_or_default();
-    let _ = SERVER.set(Server { app, token, addr: Mutex::new(addr) });
+    let addr = listen().unwrap_or_default();
+    let _ = SERVER.set(Server { token, addr: Mutex::new(addr) });
 }
 
 /// Ouvre le relais (socket Unix privée si possible, sinon TCP local) et renvoie son adresse.
 /// Chaque connexion est traitée dans sa propre tâche.
-fn listen(app: &AppHandle) -> Option<String> {
+fn listen() -> Option<String> {
     #[cfg(unix)]
     if let Some((listener, path)) = crate::ssh::control_dir().and_then(|d| bind_unix(&d)) {
-        let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(listener) = tokio::net::UnixListener::from_std(listener) else { return };
             let uid = unsafe { libc::getuid() };
@@ -182,9 +191,8 @@ fn listen(app: &AppHandle) -> Option<String> {
                 if !stream.peer_cred().is_ok_and(|c| c.uid() == uid) {
                     continue;
                 }
-                let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = handle(app, stream).await;
+                    let _ = handle(stream).await;
                 });
             }
         });
@@ -193,7 +201,6 @@ fn listen(app: &AppHandle) -> Option<String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| eprintln!("askpass : écoute locale impossible : {e}")).ok()?;
     listener.set_nonblocking(true).ok()?;
     let addr = listener.local_addr().ok()?.to_string();
-    let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::from_std(listener) else { return };
         loop {
@@ -207,9 +214,8 @@ fn listen(app: &AppHandle) -> Option<String> {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = handle(app, stream).await;
+                let _ = handle(stream).await;
             });
         }
     });
@@ -269,7 +275,7 @@ pub fn env_for(h: &SshHost) -> Vec<(String, String)> {
     let addr = {
         let mut addr = server.addr.lock().unwrap();
         if !listener_alive(&addr) {
-            if let Some(a) = listen(&server.app) {
+            if let Some(a) = listen() {
                 *addr = a;
             }
         }
@@ -310,11 +316,11 @@ pub fn env_for(h: &SshHost) -> Vec<(String, String)> {
 }
 
 /// Une invite relayée par le processus askpass.
-async fn handle<S: AsyncRead + AsyncWrite + Unpin>(app: AppHandle, stream: S) -> R<()> {
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S) -> R<()> {
     let (read, mut write) = tokio::io::split(stream);
     let server = SERVER.get().ok_or("relais non démarré")?;
     let req = read_request(read, &server.token, REQUEST_TIMEOUT).await?;
-    let answer = if req.confirm { None } else { answer(&app, &req.session, &req.prompt).await };
+    let answer = if req.confirm { None } else { answer(&req.session, &req.prompt).await };
     let reply = serde_json::to_string(&Reply { answer }).unwrap_or_default();
     write_reply(&mut write, &reply, WRITE_TIMEOUT).await
 }
@@ -344,7 +350,7 @@ async fn write_reply<W: AsyncWrite + Unpin>(write: &mut W, reply: &str, timeout:
     .map_err(|e| e.to_string())
 }
 
-async fn answer(app: &AppHandle, session: &str, prompt: &str) -> Option<String> {
+async fn answer(session: &str, prompt: &str) -> Option<String> {
     let password = is_password_prompt(prompt);
     let (host_id, label, known, retry) = {
         let mut sessions = SESSIONS.lock().unwrap();
@@ -368,7 +374,7 @@ async fn answer(app: &AppHandle, session: &str, prompt: &str) -> Option<String> 
     let (tx, rx) = oneshot::channel();
     PENDING.lock().unwrap().insert(id.clone(), tx);
     let event = PromptEvent { id: id.clone(), host_id: host_id.clone(), host: label, prompt: prompt.trim().to_string(), password, retry };
-    if app.emit("ssh-prompt", event).is_err() {
+    if !EMIT.get().is_some_and(|emit| emit(event)) {
         PENDING.lock().unwrap().remove(&id);
         return None;
     }
