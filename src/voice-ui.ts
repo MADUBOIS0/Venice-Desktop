@@ -80,7 +80,7 @@ async function loop() {
     try {
       text = await listenOnce();
     } catch (e) {
-      toast(`Micro indisponible : ${errMsg(e)}`, true);
+      toast(`${t("micUnavailable")} ${errMsg(e)}`, true);
       break;
     }
     if (!active) break;
@@ -96,7 +96,7 @@ async function loop() {
     if (last?.role === "assistant" && last.content.trim()) {
       phase = "speaking";
       render();
-      await speak(last.id, last.content).catch((e) => toast(`Lecture impossible : ${errMsg(e)}`, true));
+      await speak(last.id, last.content).catch((e) => toast(`${t("speakUnavailable")} ${errMsg(e)}`, true));
     }
   }
   active = false;
@@ -107,7 +107,7 @@ async function loop() {
 export function toggleVoice() {
   if (active) return stopVoice();
   if (dictationActive()) return toast(t("finishDictationFirst"), true);
-  if (state.mediaMode) return toast("La conversation vocale fonctionne en mode texte.", true);
+  if (state.mediaMode) return toast(t("voiceTextOnly"), true);
   active = true;
   toast(t("voiceStart"));
   loop();

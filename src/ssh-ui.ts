@@ -49,7 +49,7 @@ export function workspaceLabel(ws: string): { name: string; detail: string; remo
   if (r) {
     const base = r.path.split("/").filter(Boolean).pop() ?? "/";
     const host = r.host?.label ?? t("deletedServer");
-    return { name: `${host} : ${base}`, detail: `${r.host?.host ?? "?"}:${r.path}`, remote: true };
+    return { name: t("labelColon", { label: host, text: base }), detail: `${r.host?.host ?? "?"}:${r.path}`, remote: true };
   }
   // Préfixe interne `\\?\` enregistré par d'anciennes versions sous Windows.
   const path = ws.replace(/^\\\\\?\\(?=[A-Za-z]:)/, "");
@@ -83,7 +83,7 @@ function renderList() {
 
 function select(h: SshHost | null) {
   current = h;
-  $("#ssh-title").textContent = h ? h.label : "Nouveau serveur";
+  $("#ssh-title").textContent = h ? h.label : t("newServerTitle");
   f.label().value = h?.label ?? "";
   f.host().value = h?.host ?? "";
   f.user().value = h?.user ?? "";
@@ -188,7 +188,7 @@ async function browse(path: string) {
 
 export function openSshDialog(pick?: (workspace: string) => void) {
   onPick = pick ?? null;
-  $("#ssh-open").textContent = pick ? "Choisir ce dossier" : "Ouvrir ce dossier";
+  $("#ssh-open").textContent = pick ? t("chooseThisFolder") : t("openThisFolder");
   select(hosts[0] ?? null);
   dlg().showModal();
 }
@@ -218,10 +218,10 @@ export function initSshUi(opts: { onOpen: (ws: string) => void; toast: (msg: str
     if (!current) return;
     if (!btn.classList.contains("confirm")) {
       btn.classList.add("confirm");
-      btn.textContent = "Confirmer la suppression";
+      btn.textContent = t("confirmDelete");
       setTimeout(() => {
         btn.classList.remove("confirm");
-        btn.textContent = "Supprimer";
+        btn.textContent = t("deleteWord");
       }, 3000);
       return;
     }
@@ -266,8 +266,8 @@ const promptDlg = () => $<HTMLDialogElement>("#ssh-prompt");
 function nextPrompt() {
   if (shown || !prompts.length) return;
   shown = prompts.shift()!;
-  $("#ssh-prompt-title").textContent = `Connexion SSH : ${shown.host}`;
-  $("#ssh-prompt-text").textContent = shown.prompt || "Mot de passe :";
+  $("#ssh-prompt-title").textContent = t("labelColon", { label: t("sshConnection"), text: shown.host });
+  $("#ssh-prompt-text").textContent = shown.prompt || t("sshPromptPassword");
   $("#ssh-prompt-retry").hidden = !shown.retry;
   $("#ssh-prompt-save-row").hidden = !shown.password || !shown.hostId;
   $<HTMLInputElement>("#ssh-prompt-save").checked = false;

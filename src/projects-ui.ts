@@ -30,7 +30,10 @@ export async function loadProjects() {
 }
 
 export const projectChars = (p: Project) => p.instructions.length + p.files.reduce((n, f) => n + f.text.length, 0);
-const fmtSize = (chars: number) => (chars < 1000 ? `${chars} car.` : `${(chars / 1000).toFixed(chars < 10_000 ? 1 : 0)} k car.`);
+const fmtSize = (chars: number) =>
+  chars < 1000
+    ? t("charsCount", { n: chars })
+    : t("kCharsCount", { n: (chars / 1000).toLocaleString(locale(), { maximumFractionDigits: chars < 10_000 ? 1 : 0 }) });
 
 function renderFiles() {
   if (!editing) return;
@@ -49,7 +52,7 @@ function renderFiles() {
   $("#p-size").textContent = over
     ? `${t("tooLarge")} ${MAX_CHARS / 1_000_000} ${t("millionChars")}`
     : fileChars > FULL_CHARS
-      ? `${fmtSize(fileChars)} : ${t("excerptSearch")}`
+      ? t("labelColon", { label: fmtSize(fileChars), text: t("excerptSearch") })
       : `≈ ${Math.round(chars / 3.5).toLocaleString(locale())} ${t("tokensAddedPerMessage")}`;
   $("#p-size").classList.toggle("error", over);
 }
@@ -88,7 +91,7 @@ async function addFiles(list: Iterable<File>) {
         editing.files.push(f);
         renderFiles();
       } catch (e) {
-        notify(`${file.name} : ${errMsg(e)}`, true);
+        notify(t("labelColon", { label: file.name, text: errMsg(e) }), true);
       }
     }
   } finally {
@@ -126,7 +129,7 @@ export function openProjectDialog(p: Project | null, defaults: Partial<Project> 
   editing = p
     ? structuredClone(p)
     : { id: crypto.randomUUID(), name: "", instructions: "", files: [], createdAt: now, updatedAt: now, ...defaults };
-  $("#project-title").textContent = p ? `${t("projectDialogTitleNamed")}${p.name} »` : t("projectDialogTitle");
+  $("#project-title").textContent = p ? t("projectDialogNamed", { name: p.name }) : t("projectDialogTitle");
   $<HTMLInputElement>("#p-name").value = editing.name;
   $<HTMLTextAreaElement>("#p-instructions").value = editing.instructions;
   const del = $("#p-delete");

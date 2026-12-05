@@ -133,7 +133,7 @@ function messageHtml(m: Message, next: Message | undefined): string {
   const body = m.content
     ? renderMarkdown(withCitationLinks(m.content, m.citations))
     : streaming && !m.reasoning && !tools ? '<span class="typing"><i></i><i></i><i></i></span>' : "";
-  const meta = [m.model, m.e2ee ? `🔐 ${t("e2eeEncrypted")}` : "", m.usage ? `${m.usage.promptTokens} → ${m.usage.completionTokens} tokens` : "", m.seed != null ? `${t("seedWord")} ${m.seed}` : "", m.blurred ? t("safeModeBlurred") : "", m.cancelled ? t("interrupted") : ""]
+  const meta = [m.model, m.e2ee ? `🔐 ${t("e2eeEncrypted")}` : "", m.usage ? `${m.usage.promptTokens} → ${m.usage.completionTokens} ${t("tokensWord")}` : "", m.seed != null ? `${t("seedWord")} ${m.seed}` : "", m.blurred ? t("safeModeBlurred") : "", m.cancelled ? t("interrupted") : ""]
     .filter(Boolean)
     .join(" · ");
   const error = m.error
@@ -201,7 +201,7 @@ function mediaHtml(m: Message): string {
   }
   const player = media.kind === "video" ? `<video controls preload="metadata" src="${url}"></video>` : `<audio controls preload="metadata" src="${url}"></audio>`;
   const mb = (media.size / 1048576).toLocaleString(locale(), { maximumFractionDigits: 1 });
-  return `<div class="gen-media ${media.kind === "video" ? "video" : "audio"}">${player}<div class="row"><button class="btn-ghost sm" data-act="media-save">${icons.download} ${t("saveWord")}</button><span class="muted small">${mb} Mo · ${t("storedOnDevice")}</span></div></div>`;
+  return `<div class="gen-media ${media.kind === "video" ? "video" : "audio"}">${player}<div class="row"><button class="btn-ghost sm" data-act="media-save">${icons.download} ${t("saveWord")}</button><span class="muted small">${t("megabytes", { n: mb })} · ${t("storedOnDevice")}</span></div></div>`;
 }
 
 /** Lit le média (déchiffré par Rust) et l'expose à la WebView sous forme d'URL blob. */
@@ -230,7 +230,7 @@ function compareHtml(m: Message, main: string, streaming: boolean): string {
   const body = c.content
     ? `<div class="md">${renderMarkdown(c.content)}</div>`
     : streaming && !c.error ? '<span class="typing"><i></i><i></i><i></i></span>' : "";
-  const reasoning = c.reasoning ? `<details class="reasoning"><summary>Raisonnement</summary><div class="md">${renderMarkdown(c.reasoning)}</div></details>` : "";
+  const reasoning = c.reasoning ? `<details class="reasoning"><summary>${t("reasoning")}</summary><div class="md">${renderMarkdown(c.reasoning)}</div></details>` : "";
   const keep = !streaming && !m.toolCalls?.length && c.content ? `<button class="btn-ghost sm" data-act="keep-compare" title="${t("continueWithAnswer")}">${t("keepThisAnswer")}</button>` : "";
   return `<div class="compare-grid">
     <div class="cmp-col"><div class="cmp-head"><strong>${escapeHtml(m.model ?? "")}</strong></div>${main}</div>
@@ -272,7 +272,7 @@ export function renderConversation() {
   if (!c || c.messages.length === 0) return renderWelcome();
   const divider = (i: number) =>
     c.compaction && c.compaction.upto === i
-      ? `<details class="compaction"><summary>${t("compactedAt")} ${new Date(c.compaction.at).toLocaleString(locale())} : ${t("compactionSummary")}</summary><div class="md">${renderMarkdown(c.compaction.summary)}</div></details>`
+      ? `<details class="compaction"><summary>${t("labelColon", { label: `${t("compactedAt")} ${new Date(c.compaction.at).toLocaleString(locale())}`, text: t("compactionSummary") })}</summary><div class="md">${renderMarkdown(c.compaction.summary)}</div></details>`
       : "";
   el.messages.innerHTML = `<div class="thread">${c.messages.map((m, i) => divider(i) + messageHtml(m, c.messages[i + 1])).join("")}${divider(c.messages.length)}</div>`;
   scrollBottom();

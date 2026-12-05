@@ -3,7 +3,7 @@ import { api, type GitFile, type GitStatus, type Usage } from "./api";
 import { usageOf } from "./usage";
 import { diffHtml } from "./agent";
 import { escapeHtml } from "./markdown";
-import { t } from "./i18n";
+import { onLangChange, t } from "./i18n";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const errMsg = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
@@ -25,16 +25,18 @@ let refreshTimer = 0;
 const panel = () => $("#git-panel");
 export const isGitPanelOpen = () => !panel().hidden;
 
-const LABEL: Record<string, string> = {
-  M: t("modified"),
-  A: t("added"),
-  D: t("deleted"),
-  R: t("renamed"),
-  C: t("copiedWord"),
-  U: t("conflict"),
-  "?": t("newFile"),
-  T: t("typeChanged"),
+/** Libellé d'un code d'état git, traduit à chaque rendu (la langue peut changer). */
+const LABEL_KEY: Record<string, string> = {
+  M: "modified",
+  A: "added",
+  D: "deleted",
+  R: "renamed",
+  C: "copiedWord",
+  U: "conflict",
+  "?": "newFile",
+  T: "typeChanged",
 };
+const label = (code: string) => (LABEL_KEY[code] ? t(LABEL_KEY[code]) : code);
 
 const staged = (f: GitFile) => f.index !== " " && f.index !== "?";
 const unstaged = (f: GitFile) => f.worktree !== " " || f.index === "?";
@@ -67,7 +69,7 @@ function fileRow(f: GitFile, inIndex: boolean): string {
     : `<button class="icon-btn sm" data-git="discard" title="${t("discardChanges")}">↺</button>
        <button class="icon-btn sm" data-git="stage" title="${t("stage")}">+</button>`;
   return `<div class="git-file" data-path="${escapeHtml(f.path)}" data-staged="${inIndex}" data-untracked="${untracked(f)}" title="${escapeHtml(f.origPath ? `${f.origPath} → ${f.path}` : f.path)}">
-    <span class="git-code c-${escapeHtml(code === "?" ? "N" : code)}" title="${LABEL[code] ?? code}">${code === "?" ? "N" : escapeHtml(code)}</span>
+    <span class="git-code c-${escapeHtml(code === "?" ? "N" : code)}" title="${escapeHtml(label(code))}">${code === "?" ? "N" : escapeHtml(code)}</span>
     <span class="git-name">${escapeHtml(name)} <small>${escapeHtml(dir)}</small></span>
     <span class="git-actions">${actions}</span>
   </div>`;
@@ -98,7 +100,7 @@ function render() {
   const section = (title: string, files: GitFile[], idx: boolean, all: string) =>
     files.length
       ? `<div class="git-section"><div class="git-section-head"><span>${title} <small>${files.length}</small></span>
-           <button class="btn-ghost sm" data-git="${all}">${idx ? "Tout retirer" : "Tout indexer"}</button></div>
+           <button class="btn-ghost sm" data-git="${all}">${idx ? t("unstageAll") : t("stageAll")}</button></div>
            ${files.map((f) => fileRow(f, idx)).join("")}</div>`
       : "";
   body.innerHTML =
@@ -122,7 +124,7 @@ export async function refreshGit(quiet = true) {
     status = await api.gitStatus(ws);
   } catch (e) {
     status = null;
-    if (!quiet) deps.toast(`Git : ${errMsg(e)}`, true);
+    if (!quiet) deps.toast(t("labelColon", { label: t("git"), text: errMsg(e) }), true);
     $("#git-body").innerHTML = `<p class="error small">${escapeHtml(errMsg(e))}</p>`;
     renderBadge();
     return;
@@ -176,7 +178,7 @@ async function op(label: string, fn: () => Promise<unknown>, success?: string) {
     const out = await fn();
     if (success) deps.toast(typeof out === "string" && out.trim() ? `${success} — ${out.trim().split("\n").pop()}` : success);
   } catch (e) {
-    deps.toast(`${label} : ${errMsg(e)}`, true);
+    deps.toast(t("labelColon", { label, text: errMsg(e) }), true);
   } finally {
     busy = false;
     panel().classList.remove("busy");
@@ -209,7 +211,7 @@ async function generateMessage() {
   try {
     let diff = await api.gitDiff(ws, null, hasStaged, false);
     if (!diff.trim()) throw new Error(t("nothingToDescribe"));
-    if (diff.length > 40000) diff = `${diff.slice(0, 40000)}\n[… diff tronqué]`;
+    if (diff.length > 40000) diff = `${diff.slice(0, 40000)}\n${t("diffTruncated")}`;
     const history = (await api.gitLog(ws, 8).catch(() => [])).map((c) => `- ${c.subject}`).join("\n");
     const model = deps.model();
     area.value = "";
@@ -226,7 +228,7 @@ async function generateMessage() {
             role: "system",
             content: t("commitMsgSystem"),
           },
-          { role: "user", content: `${t("previousCommits")}\n${history || `(${t("noneWord")})`}\n\n${t("diffWord")} ${hasStaged ? t("stagedDiff") : t("worktreeDiff")} :\n${diff}` },
+          { role: "user", content: `${t("previousCommits")}\n${history || `(${t("noneWord")})`}\n\n${t("labelColon", { label: `${t("diffWord")} ${hasStaged ? t("stagedDiff") : t("worktreeDiff")}`, text: "" }).trimEnd()}\n${diff}` },
         ],
       },
       (ev) => {
@@ -256,6 +258,8 @@ export function toggleGitPanel(open?: boolean) {
 
 export function initGitUi(d: Deps) {
   deps = d;
+  // Bascule FR ↔ EN : puce de la barre du haut et contenu du panneau redessinés.
+  onLangChange(() => (status ? render() : renderBadge()));
   $("#git-btn").addEventListener("click", () => toggleGitPanel());
   $("#git-close").addEventListener("click", () => toggleGitPanel(false));
   $("#git-refresh").addEventListener("click", () => refreshGit(false));
