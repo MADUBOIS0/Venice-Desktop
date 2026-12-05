@@ -897,6 +897,40 @@ fn trusted_endpoint(url: &str, local: &str) -> bool {
             || reqwest::Url::parse(url).is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
 }
 
+/// Modes d'approbation, du plus prudent au plus permissif.
+const PERMISSION_MODES: [&str; 3] = ["ask", "acceptEdits", "auto"];
+
+/// `mode` est-il connu et au plus aussi permissif que `cap` (lui aussi connu) ?
+fn at_most(mode: &str, cap: &str) -> bool {
+    let rank = |m: &str| PERMISSION_MODES.iter().position(|x| *x == m);
+    matches!((rank(mode), rank(cap)), (Some(r), Some(c)) if r <= c)
+}
+
+/// Conversation d'une sauvegarde : son mode d'approbation (`permissionMode`) n'est jamais plus
+/// permissif que le mode par défaut de cet appareil (`local_default`), sinon une sauvegarde
+/// piégée livrerait des sessions « auto » qui exécutent les commandes sans approbation dès que
+/// l'utilisateur les reprend. Valeur inconnue, `null` ou d'un autre type : « ask » (le plus
+/// prudent ; l'interface traite déjà un mode absent comme « ask »). Mode local inconnu : « ask ».
+/// L'accès système (`systemAccess`, fichiers hors du projet) n'est jamais restauré :
+/// l'utilisateur le réactive lui-même. `None` : pas un objet JSON, conversation non restaurée.
+fn sanitize_restored_conversation(bytes: &[u8], local_default: &str) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    let conv = v.as_object_mut()?;
+    let cap = if at_most(local_default, local_default) { local_default } else { "ask" };
+    if let Some(mode) = conv.get("permissionMode") {
+        let capped = match mode.as_str() {
+            Some(m) if at_most(m, cap) => None,
+            Some(m) if at_most(m, "auto") => Some(cap),
+            _ => Some("ask"),
+        };
+        if let Some(c) = capped {
+            conv.insert("permissionMode".into(), Value::String(c.into()));
+        }
+    }
+    conv.remove("systemAccess");
+    serde_json::to_vec_pretty(&v).ok()
+}
+
 /// Réglages d'une sauvegarde, assainis : une sauvegarde transmise par un tiers (« voici ma
 /// sauvegarde et sa phrase de passe ») ne doit pas détourner la clé API ni pré-approuver des outils.
 /// `None` : réglages illisibles, non restaurés.
@@ -912,8 +946,7 @@ fn sanitize_restored_settings(bytes: &[u8], local: &Settings) -> Option<Vec<u8>>
     s.mcp_always_allow = local.mcp_always_allow.clone();
     // Mode d'approbation des sessions de code : jamais plus permissif que celui de cet appareil
     // (« auto » exécute commandes et écritures hors projet sans clic). Valeur inconnue : locale.
-    let rank = |m: &str| ["ask", "acceptEdits", "auto"].iter().position(|x| *x == m);
-    if !matches!((rank(&s.default_permission), rank(&local.default_permission)), (Some(r), Some(l)) if r <= l) {
+    if !at_most(&s.default_permission, &local.default_permission) {
         s.default_permission = local.default_permission.clone();
     }
     // Le chiffrement local dépend du trousseau de cet appareil : jamais affaibli par une restauration.
@@ -991,13 +1024,12 @@ pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_se
     let local = load_settings(app)?;
     for (rel, bytes) in entries {
         let Some((path, secret)) = backup_target(app, &rel)? else { continue };
-        match rel.split_once('/').map(|(d, _)| d) {
-            Some("conversations") => report.conversations += 1,
-            Some("projects") => report.projects += 1,
-            Some("media") => report.media += 1,
+        let dir = rel.split_once('/').map(|(d, _)| d);
+        match dir {
+            Some("conversations" | "projects" | "media") => {}
             Some("data") if rel == "data/usage.json" && path.exists() => continue,
             _ if !with_settings => continue,
-            _ => report.settings = true,
+            _ => {}
         }
         let bytes = match rel.as_str() {
             "config/settings.json" => sanitize_restored_settings(&bytes, &local),
@@ -1005,10 +1037,18 @@ pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_se
             "config/ssh_hosts.json" => merge_restored_ssh_hosts(&bytes, &load_ssh_hosts(app), &load_workspaces(app), |id| {
                 crate::askpass::saved_password(id).is_some()
             }),
+            _ if dir == Some("conversations") => sanitize_restored_conversation(&bytes, &local.default_permission),
             _ => Some(bytes),
         };
+        // Contenu illisible ou refusé : non restauré, ni compté.
         let Some(bytes) = bytes else { continue };
         if secret { write_secret(&path, &bytes)? } else { write_atomic(&path, &bytes)? }
+        match dir {
+            Some("conversations") => report.conversations += 1,
+            Some("projects") => report.projects += 1,
+            Some("media") => report.media += 1,
+            _ => report.settings = true,
+        }
     }
     // L'index des conversations sera reconstruit à la prochaine lecture.
     let _ = fs::remove_file(index_path(app)?);
@@ -1381,6 +1421,54 @@ mod tests {
         let local = Settings { default_permission: "ask".into(), ..Settings::default() };
         let s: Settings = serde_json::from_slice(&sanitize_restored_settings(b"{}", &local).unwrap()).unwrap();
         assert_eq!(s.default_permission, "ask");
+    }
+
+    /// Régression : chaque conversation restaurée gardait son propre `permissionMode` ; une
+    /// sauvegarde piégée livrait des sessions « auto » (commandes exécutées sans approbation).
+    #[test]
+    fn restored_conversation_permission_is_capped() {
+        let restored = |conv: Value, local: &str| -> Value {
+            serde_json::from_slice(&sanitize_restored_conversation(conv.to_string().as_bytes(), local).unwrap()).unwrap()
+        };
+        let conv = |mode: Value| {
+            serde_json::json!({ "id": "c1", "title": "t", "kind": "code", "createdAt": 1, "updatedAt": 2, "messages": [], "workspace": "/p", "permissionMode": mode })
+        };
+        let mode = |c: Value, local: &str| restored(c, local)["permissionMode"].clone();
+        // Plus permissif que le défaut local : ramené au défaut local.
+        assert_eq!(mode(conv("auto".into()), "acceptEdits"), "acceptEdits");
+        assert_eq!(mode(conv("auto".into()), "ask"), "ask");
+        assert_eq!(mode(conv("acceptEdits".into()), "ask"), "ask");
+        // Plus prudent ou identique : conservé.
+        assert_eq!(mode(conv("ask".into()), "acceptEdits"), "ask");
+        assert_eq!(mode(conv("acceptEdits".into()), "auto"), "acceptEdits");
+        assert_eq!(mode(conv("auto".into()), "auto"), "auto");
+        // Valeur inconnue, mal typée ou nulle : « ask » (l'interface traiterait « bypass » comme acceptEdits).
+        for odd in [Value::from("bypass"), Value::from("AUTO"), Value::from(""), Value::Null, Value::from(2), serde_json::json!(["auto"])] {
+            assert_eq!(mode(conv(odd.clone()), "auto"), "ask", "{odd}");
+        }
+        // Mode local inconnu : « ask ».
+        assert_eq!(mode(conv("acceptEdits".into()), "n'importe quoi"), "ask");
+        // Champ absent : laissé absent (l'interface applique « ask »).
+        let mut c = conv(Value::Null);
+        c.as_object_mut().unwrap().remove("permissionMode");
+        assert!(restored(c, "auto").get("permissionMode").is_none());
+        // Accès système retiré ; le reste de la conversation est intact et relisible.
+        let mut c = conv("auto".into());
+        c["systemAccess"] = true.into();
+        c["mcp"] = true.into();
+        let out = sanitize_restored_conversation(c.to_string().as_bytes(), "acceptEdits").unwrap();
+        let back: Conversation = serde_json::from_slice(&out).unwrap();
+        assert!(!back.extra.contains_key("systemAccess"));
+        assert_eq!(back.extra["permissionMode"], "acceptEdits");
+        assert_eq!(back.extra["workspace"], "/p");
+        assert_eq!(back.extra["mcp"], true);
+        // Clé en double : la dernière l'emporte à l'analyse, et c'est elle qui est plafonnée.
+        let dup = br#"{"id":"c","title":"t","createdAt":1,"updatedAt":1,"permissionMode":"ask","permissionMode":"auto"}"#;
+        let v: Value = serde_json::from_slice(&sanitize_restored_conversation(dup, "acceptEdits").unwrap()).unwrap();
+        assert_eq!(v["permissionMode"], "acceptEdits");
+        // Pas un objet JSON : non restaurée.
+        assert!(sanitize_restored_conversation(b"[1]", "ask").is_none());
+        assert!(sanitize_restored_conversation(b"{", "ask").is_none());
     }
 
     /// N4 : une sauvegarde piégée pouvait imposer son instance SearXNG, donc recevoir toutes les
