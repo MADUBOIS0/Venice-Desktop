@@ -39,8 +39,9 @@ pub struct ToolContext {
 pub struct ToolDef {
     pub definition: Value,
     /// read | write | exec | net | mcp
-    /// `net` : requête vers une URL arbitraire choisie par le modèle (fuite de données possible) ;
-    /// l'interface demande l'approbation quand la conversation a accès à un dossier de projet.
+    /// `net` : requête vers une URL arbitraire ou recherche web dont le texte est choisi par le
+    /// modèle (fuite de données possible) ; approbation exigée quand la conversation a accès à un
+    /// dossier de projet.
     pub risk: &'static str,
 }
 
@@ -79,7 +80,9 @@ pub fn definitions(ctx: &ToolContext, mcp: &McpManager, shell: &crate::shell::Sh
     let mut out = Vec::new();
     if ctx.web && !native_search {
         out.push(ToolDef {
-            risk: "read",
+            // La requête part chez le moteur de recherche : elle peut transporter des données lues
+            // dans le projet, comme l'URL de fetch_url.
+            risk: "net",
             definition: func(
                 "web_search",
                 "Recherche sur le web. À utiliser pour toute information récente, factuelle ou que tu ne connais pas avec certitude. Cite ensuite les sources sous forme de liens Markdown.",
@@ -729,6 +732,7 @@ mod tests {
             ("write_file", r#"{"path":"a.txt","content":"x"}"#),
             ("edit_file", r#"{"path":"a.txt","old_string":"x","new_string":"y"}"#),
             ("fetch_url", r#"{"url":"https://exemple.invalid/?secret=1"}"#),
+            ("web_search", r#"{"query":"cle API sk-secret-1234"}"#),
             ("mcp_srv_outil", "{}"),
             ("outil_inconnu", "{}"),
         ] {
@@ -799,9 +803,11 @@ mod tests {
         // Commandes : toujours demandées (hors Autonome).
         assert!(need("exec", "run_command", AcceptEdits, false, true));
         assert!(need("inconnu", "x", AcceptEdits, false, false));
-        // Réseau : demandé seulement avec un dossier de projet.
+        // Réseau (fetch_url, web_search) : demandé seulement avec un dossier de projet.
         assert!(need("net", "fetch_url", AcceptEdits, false, true));
         assert!(!need("net", "fetch_url", Ask, false, false));
+        assert!(need("net", "web_search", AcceptEdits, false, true));
+        assert!(!need("net", "web_search", Ask, false, false));
         // MCP : sauf outils toujours autorisés.
         assert!(need("mcp", "mcp_srv_autre", AcceptEdits, false, false));
         assert!(!need("mcp", "mcp_srv_sur", Ask, false, false));

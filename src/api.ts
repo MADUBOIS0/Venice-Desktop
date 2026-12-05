@@ -434,7 +434,7 @@ export interface ToolContext {
   project?: string;
 }
 
-/** `net` : requête vers une URL choisie par le modèle (fetch_url), approuvée en mode Code. */
+/** `net` : requête vers une URL ou recherche choisie par le modèle (fetch_url, web_search), approuvée en mode Code. */
 export type Risk = "read" | "write" | "exec" | "net" | "mcp";
 
 export interface ToolDef {

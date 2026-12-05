@@ -292,8 +292,10 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   let approval = "";
   let fullValue = "";
   if (tc.status === "pending") {
-    // Approbation : la commande ou l'URL complète, jamais tronquée (le titre, lui, l'est).
-    const value = tc.name === "run_command" ? str(args.command) : tc.name === "fetch_url" ? str(args.url) : "";
+    // Approbation : la commande, l'URL ou la requête de recherche complète, jamais tronquée
+    // (le titre, lui, l'est).
+    const value =
+      tc.name === "run_command" ? str(args.command) : tc.name === "fetch_url" ? str(args.url) : tc.name === "web_search" ? str(args.query) : "";
     if (value) {
       const warn = tc.name === "run_command" && suspiciousCommand(value) ? `<div class="tool-warn">${t("commandSuspicious")}</div>` : "";
       fullValue = `<div class="tool-full">${warn}<pre class="tool-cmd">${escapeHtml(value)}</pre></div>`;
@@ -306,7 +308,13 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
           : "";
     const question = tc.outside
       ? `${risk === "write" ? t("modifyWord") : t("readWord")} <strong>${t("outsideProject")}</strong> : ${code(tc.outside, 200)} ?`
-      : risk === "exec" ? t("approveExec") : risk === "write" ? t("approveWrite") : risk === "net" ? t("approveNet") : t("approveCall");
+      : risk === "exec"
+        ? t("approveExec")
+        : risk === "write"
+          ? t("approveWrite")
+          : risk === "net"
+            ? tc.name === "web_search" ? t("approveSearch") : t("approveNet")
+            : t("approveCall");
     approval = `<div class="tool-approve${tc.outside ? " outside" : ""}">
       <span>${question}</span>
       <span class="row">

