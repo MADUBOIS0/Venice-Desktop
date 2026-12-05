@@ -3,7 +3,7 @@ import { api, type Kind, type Project } from "./api";
 import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
 import { findProject, openProjectDialog, projectList } from "./projects-ui";
-import { convOf, defaultModelFor, el, errMsg, opts, projectWorkspace, runFor, state } from "./state";
+import { convOf, defaultModelFor, el, errMsg, opts, projectWorkspace, runsOf, state } from "./state";
 import { fillTopModelSelect, icons, toast } from "./ui";
 import { renderChrome, setOpt, updateComposerState } from "./chrome";
 import { renderConversation } from "./thread";
@@ -43,8 +43,8 @@ export function renderSidebar() {
       bucket = b;
     }
     // Exécution en cours (affichée ou en arrière-plan), et approbation en attente.
-    const run = runFor(c.id);
-    const active = (c.id === state.current?.id ? " active" : "") + (run?.busy ? " running" : "") + (run?.busy && run.approvals.size ? " waiting" : "");
+    const runs = runsOf(c.id);
+    const active = (c.id === state.current?.id ? " active" : "") + (runs.length ? " running" : "") + (runs.some((r) => r.approvals.size) ? " waiting" : "");
     const subParts = [
       c.workspace ? workspaceLabel(c.workspace).name : "",
       !pf && c.projectId ? (findProject(c.projectId)?.name ?? "") : "",
@@ -186,10 +186,9 @@ el.convList.addEventListener("click", async (ev) => {
       setTimeout(() => btn.classList.remove("confirm"), 3000);
       return;
     }
-    const run = runFor(id);
-    // L'exécution arrêtée ne doit pas réenregistrer la conversation supprimée.
+    // Les exécutions arrêtées (toutes ses tâches) ne doivent pas réenregistrer la conversation supprimée.
     markDeleted(id);
-    if (run?.busy) await stopRun(run);
+    await Promise.all(runsOf(id).map(stopRun));
     state.live.delete(id);
     await api.deleteConversation(id);
     if (state.current?.id === id) newChat();

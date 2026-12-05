@@ -868,6 +868,16 @@ const DICT: Record<string, Entry> = {
   taskOpen: { fr: "Ouvrir", en: "Open" },
   taskStop: { fr: "Arrêter cette tâche", en: "Stop this task" },
   taskStopAll: { fr: "Tout arrêter", en: "Stop all" },
+  // Tâches parallèles dans une même conversation (blocs du fil)
+  taskLabel: { fr: "Tâche", en: "Task" },
+  taskUntitled: { fr: "Tâche sans titre", en: "Untitled task" },
+  taskStatusRunning: { fr: "En cours", en: "Running" },
+  taskStatusWaiting: { fr: "Approbation requise", en: "Awaiting approval" },
+  taskStatusDone: { fr: "Terminée", en: "Done" },
+  taskStatusStopped: { fr: "Arrêtée", en: "Stopped" },
+  taskStatusError: { fr: "Erreur", en: "Error" },
+  taskSelectTitle: { fr: "Cliquer pour suivre cette tâche (barre d'activité, Échap)", en: "Click to follow this task (activity bar, Escape)" },
+  sendAsTaskTitle: { fr: "Envoyer comme nouvelle tâche, en parallèle", en: "Send as a new task, in parallel" },
 
   // ---------------------------------------------------------------- run.ts
   autoContinueText: { fr: "Continue : exécute directement les actions annoncées avec les outils, sans les décrire.", en: "Continue: directly execute the announced actions with the tools, without describing them." },

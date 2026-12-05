@@ -1,13 +1,13 @@
 // Fil de la conversation : accueil, rendu des messages, édition et régénération.
 import { INIT_AGENTS_PROMPT, toolCardHtml } from "./agent";
-import { api, type Citation, type Message, type Risk } from "./api";
+import { api, type Citation, type Conversation, type Message, type Risk } from "./api";
 import { escapeHtml, renderMarkdown, safeImageSrc } from "./markdown";
 import { openSshDialog, workspaceLabel } from "./ssh-ui";
 import { findProject, openProjectDialog, projectChars } from "./projects-ui";
-import { el, FULL_PROJECT_CHARS, opts, state } from "./state";
+import { el, FULL_PROJECT_CHARS, opts, runFor, runOfTask, runsOf, state } from "./state";
 import { autoGrow, copy, fillTopModelSelect, icons, isVenice, toast } from "./ui";
-import { chooseWorkspace, renderChrome, selectWorkspace } from "./chrome";
-import { runAgent, runImage, runQueued, runTransform, runTurn, saveCurrent } from "./run";
+import { chooseWorkspace, renderChrome, selectWorkspace, updateComposerState } from "./chrome";
+import { renderActivity, runAgent, runImage, runQueued, runsChanged, runTransform, runTurn, saveCurrent, stopRun } from "./run";
 import { fork, switchBranch } from "./branches";
 import { initSpeech, speak, speakingId } from "./speech";
 import { openLightbox } from "./lightbox";
@@ -117,7 +117,8 @@ function messageHtml(m: Message, next: Message | undefined): string {
       </div>
     </div>`;
   }
-  const streaming = state.busy?.msgId === m.id;
+  // En cours d'écriture par l'une des exécutions (tâches) de la conversation affichée.
+  const streaming = !!state.current && runsOf(state.current.id).some((r) => r.busy?.msgId === m.id);
   const reasoning = m.reasoning
     ? `<details class="reasoning"${streaming && !m.content ? " open" : ""}><summary>${t("reasoning")}</summary><div class="md">${renderMarkdown(m.reasoning)}</div></details>`
     : "";
@@ -274,9 +275,72 @@ export function renderConversation() {
     c.compaction && c.compaction.upto === i
       ? `<details class="compaction"><summary>${t("labelColon", { label: `${t("compactedAt")} ${new Date(c.compaction.at).toLocaleString(locale())}`, text: t("compactionSummary") })}</summary><div class="md">${renderMarkdown(c.compaction.summary)}</div></details>`
       : "";
-  el.messages.innerHTML = `<div class="thread">${c.messages.map((m, i) => divider(i) + messageHtml(m, c.messages[i + 1])).join("")}${divider(c.messages.length)}</div>`;
+  // Tâches parallèles : chaque bloc contigu de messages d'une tâche est regroupé sous un en-tête.
+  let html = "";
+  c.messages.forEach((m, i) => {
+    const prev = c.messages[i - 1];
+    if (prev?.taskId && prev.taskId !== m.taskId) html += "</section>";
+    html += divider(i);
+    if (m.taskId && prev?.taskId !== m.taskId) html += `<section class="task-block" data-task="${escapeHtml(m.taskId)}">${taskHeadHtml(c, m.taskId)}`;
+    html += messageHtml(m, c.messages[i + 1]);
+  });
+  if (c.messages[c.messages.length - 1]?.taskId) html += "</section>";
+  el.messages.innerHTML = `<div class="thread">${html}${divider(c.messages.length)}</div>`;
+  markSelectedTask();
   scrollBottom();
 }
+
+/** Statut affiché d'une tâche : celui de son exécution si elle tourne, sinon celui enregistré. */
+function taskStatus(c: Conversation, taskId: string): string {
+  const run = runOfTask(c.id, taskId);
+  if (run) return run.approvals.size ? "waiting" : run.queued ? "queued" : "running";
+  const s = c.tasks?.find((x) => x.id === taskId)?.status ?? "done";
+  // Exécution interrompue (application fermée) : jamais « en cours » sans exécution.
+  return s === "running" || s === "waiting" ? "stopped" : s;
+}
+
+const TASK_STATUS_KEY: Record<string, string> = {
+  running: "taskStatusRunning",
+  waiting: "taskStatusWaiting",
+  queued: "queuedWaiting",
+  done: "taskStatusDone",
+  stopped: "taskStatusStopped",
+  error: "taskStatusError",
+};
+
+function taskHeadHtml(c: Conversation, taskId: string): string {
+  const task = c.tasks?.find((x) => x.id === taskId);
+  const status = taskStatus(c, taskId);
+  const active = status === "running" || status === "waiting" || status === "queued";
+  return `<div class="task-block-head" data-status="${status}" title="${escapeHtml(t("taskSelectTitle"))}">
+    <span class="task-dot"></span>
+    <span class="task-block-label">${escapeHtml(t("taskLabel"))}</span>
+    <span class="task-block-title">${escapeHtml(task?.title ?? t("taskUntitled"))}</span>
+    <span class="task-block-status">${escapeHtml(t(TASK_STATUS_KEY[status] ?? "taskStatusDone"))}</span>
+    ${active ? `<button type="button" class="icon-btn sm" data-task-stop title="${escapeHtml(t("taskStop"))}" aria-label="${escapeHtml(t("taskStop"))}">${icons.stop}</button>` : ""}
+  </div>`;
+}
+
+/** Met en évidence la tâche suivie (barre d'activité, Échap) dans le fil. */
+function markSelectedTask() {
+  const c = state.current;
+  const sel = c ? runFor(c.id) : undefined;
+  const multi = !!c && runsOf(c.id).length > 1;
+  el.messages.querySelectorAll<HTMLElement>(".task-block").forEach((b) => b.classList.toggle("selected", multi && sel?.taskId === b.dataset.task));
+}
+
+/** Rafraîchit les en-têtes de tâches (statut, bouton d'arrêt) sans redessiner les messages. */
+function refreshTaskHeads() {
+  const c = state.current;
+  if (!c) return;
+  el.messages.querySelectorAll<HTMLElement>(".task-block").forEach((b) => {
+    const head = b.querySelector<HTMLElement>(".task-block-head");
+    const id = b.dataset.task!;
+    if (head && head.dataset.status !== taskStatus(c, id)) head.outerHTML = taskHeadHtml(c, id);
+  });
+  markSelectedTask();
+}
+window.addEventListener("venice:runs", refreshTaskHeads);
 
 /** Re-rendu d'un seul message, limité à une fois par frame pendant le streaming. */
 const dirty = new Set<Message>();
@@ -293,16 +357,19 @@ export function rerenderMessage(m: Message, force = false) {
       const idx = c.messages.indexOf(msg);
       if (idx < 0) continue;
       if (!node) {
-        // Nouveau message (tour suivant de l'agent) : on l'ajoute au fil.
+        // Nouveau message (tour suivant de l'agent) : on l'ajoute au fil, juste après le
+        // précédent (une tâche insère dans son bloc, pas forcément en fin de fil).
         const thread = el.messages.querySelector(".thread");
-        if (!thread) {
+        const prev = c.messages[idx - 1];
+        const prevNode = prev && el.messages.querySelector(`.msg[data-id="${CSS.escape(String(prev.id))}"]`);
+        // Début d'un autre bloc (tâche) : rendu complet, pour l'en-tête.
+        if (!thread || (prev && !prevNode) || (prev?.taskId ?? "") !== (msg.taskId ?? "")) {
           renderConversation();
           break;
         }
-        thread.insertAdjacentHTML("beforeend", messageHtml(msg, c.messages[idx + 1]));
+        if (prevNode) prevNode.insertAdjacentHTML("afterend", messageHtml(msg, c.messages[idx + 1]));
+        else thread.insertAdjacentHTML("afterbegin", messageHtml(msg, c.messages[idx + 1]));
         // Le message précédent perd ses actions de fin de tour.
-        const prev = c.messages[idx - 1];
-        const prevNode = prev && el.messages.querySelector(`.msg[data-id="${CSS.escape(String(prev.id))}"]`);
         if (prevNode) prevNode.outerHTML = messageHtml(prev, msg);
         continue;
       }
@@ -325,6 +392,23 @@ export function rerenderMessage(m: Message, force = false) {
 
 el.messages.addEventListener("click", async (ev) => {
   const target = ev.target as HTMLElement;
+  // Plusieurs tâches en cours : cliquer dans un bloc (ou dans le fil principal) le fait suivre.
+  const conv = state.current;
+  if (conv && runsOf(conv.id).length > 1 && target.closest(".msg, .task-block-head")) {
+    const run = runOfTask(conv.id, target.closest<HTMLElement>(".task-block")?.dataset.task);
+    if (run && run !== runFor(conv.id)) {
+      state.selectedRun.set(conv.id, run.id);
+      markSelectedTask();
+      renderActivity();
+      updateComposerState();
+      runsChanged();
+    }
+  }
+  if (target.closest("[data-task-stop]") && conv) {
+    const run = runOfTask(conv.id, target.closest<HTMLElement>(".task-block")?.dataset.task);
+    if (run) stopRun(run);
+    return;
+  }
   // Contenu Markdown (texte du modèle) : aucun attribut de contrôle n'y est honoré
   // (data-approve, data-act, data-ws…). Seul le bouton « Copier » des blocs de code,
   // injecté par l'application après désinfection, y est actif.

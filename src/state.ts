@@ -108,6 +108,13 @@ export interface RunState {
   lastRun: RunOutcome | null;
   /** En file d'attente : le nombre maximal d'exécutions simultanées est atteint. */
   queued?: boolean;
+  /** Messages produits par cette exécution (question de départ comprise). */
+  own: Set<string>;
+  /**
+   * Contexte figé au démarrage : messages visibles par cette exécution, hors ceux des autres
+   * exécutions alors en cours (une tâche ne voit pas le travail inachevé des autres).
+   */
+  context: Set<string>;
 }
 
 /** Décision d'approbation d'un outil, en attente de choix dans une carte. */
@@ -118,24 +125,38 @@ export const uid = () => crypto.randomUUID();
 /** Approbations vides : renvoyées quand aucune conversation n'est affichée. */
 const EMPTY_APPROVALS = new Map<string, ApprovalResolve>();
 
-/** Exécution en cours (ou passée) d'une conversation, si elle existe. */
-export const runFor = (convId: string): RunState | undefined => state.runs.get(convId);
+/** Exécutions actives d'une conversation (plusieurs tâches possibles), les plus anciennes d'abord. */
+export const runsOf = (convId: string): RunState[] =>
+  [...state.runs.values()].filter((r) => r.convId === convId && r.busy).sort((a, b) => a.startedAt - b.startedAt);
 
-/** Crée (au besoin) et renvoie l'état d'exécution d'une conversation. */
-export const ensureRun = (convId: string): RunState => {
-  let r = state.runs.get(convId);
-  if (!r) {
-    r = {
-      id: uid(),
-      convId,
-      startedAt: Date.now(),
-      busy: null,
-      activity: null,
-      approvals: new Map(),
-      lastRun: null,
-    };
-    state.runs.set(convId, r);
-  }
+/**
+ * Exécution « sélectionnée » d'une conversation : celle choisie dans le fil (bloc de tâche),
+ * sinon la plus récente. C'est elle que suivent la barre d'activité, Échap et le bouton d'arrêt.
+ */
+export const runFor = (convId: string): RunState | undefined => {
+  const runs = runsOf(convId);
+  const sel = state.selectedRun.get(convId);
+  return runs.find((r) => r.id === sel) ?? runs[runs.length - 1];
+};
+
+/** Exécution d'une tâche précise (undefined = fil principal), si elle tourne. */
+export const runOfTask = (convId: string, taskId?: string) => runsOf(convId).find((r) => r.taskId === taskId);
+
+/** Enregistre une nouvelle exécution (retirée de `state.runs` à la fin). */
+export const newRun = (convId: string, taskId?: string): RunState => {
+  const r: RunState = {
+    id: uid(),
+    convId,
+    ...(taskId ? { taskId } : {}),
+    startedAt: Date.now(),
+    busy: null,
+    activity: null,
+    approvals: new Map(),
+    lastRun: null,
+    own: new Set(),
+    context: new Set(),
+  };
+  state.runs.set(r.id, r);
   return r;
 };
 
@@ -192,6 +213,10 @@ export const state = {
    * conversation a son propre run, ce qui permet à plusieurs agents de tourner en parallèle.
    */
   runs: new Map<string, RunState>(),
+  /** Exécution choisie dans chaque conversation (id de run), cf. `runFor`. */
+  selectedRun: new Map<string, string>(),
+  /** Bilan de la dernière exécution terminée, par conversation. */
+  lastRuns: new Map<string, RunOutcome>(),
   /**
    * Conversations dont une exécution est en cours : l'objet en mémoire fait foi (la boucle le
    * modifie et l'enregistre), il est réutilisé quand on rouvre la conversation au lieu d'une
@@ -203,14 +228,16 @@ export const state = {
   get busy() {
     return state.current ? runFor(state.current.id)?.busy ?? null : null;
   },
-  get approvals() {
-    return state.current ? runFor(state.current.id)?.approvals ?? EMPTY_APPROVALS : EMPTY_APPROVALS;
+  /** Approbations en attente de toutes les tâches de la conversation affichée (cartes du fil). */
+  get approvals(): ReadonlyMap<string, ApprovalResolve> {
+    const runs = state.current ? runsOf(state.current.id) : [];
+    return runs.length === 1 ? runs[0].approvals : runs.length ? new Map(runs.flatMap((r) => [...r.approvals])) : EMPTY_APPROVALS;
   },
   get activity() {
     return state.current ? runFor(state.current.id)?.activity ?? null : null;
   },
   get lastRun() {
-    return state.current ? runFor(state.current.id)?.lastRun ?? null : null;
+    return state.current ? state.lastRuns.get(state.current.id) ?? null : null;
   },
   update: null as UpdateInfo | null,
   /** Projet affiché dans la barre latérale ("" = toutes les conversations). */

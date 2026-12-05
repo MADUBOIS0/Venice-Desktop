@@ -6,7 +6,7 @@ import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
 import { scheduleGitRefresh } from "./git-ui";
 import { findProject } from "./projects-ui";
-import { activeRuns, el, ensureRun, errMsg, maxContext, modelInfo, opts, runFor, shown, state, sysPrompt, toolCtx, uid, type Activity, type RunOutcome, type RunState } from "./state";
+import { activeRuns, el, errMsg, maxContext, modelInfo, newRun, opts, runFor, runOfTask, runsOf, shown, state, sysPrompt, toolCtx, uid, type Activity, type RunOutcome, type RunState } from "./state";
 import { autoGrow, autoModel, modelsOf, modelTitle, toast } from "./ui";
 import { refreshConvs, renderSidebar } from "./sidebar";
 import { loadInstructions, renderChrome, toggleWsMenu, updateComposerState } from "./chrome";
@@ -43,10 +43,10 @@ export async function saveCurrent() {
 }
 
 export async function send() {
-  if (state.busy) return stop();
   const text = el.input.value.trim();
   const { images, files } = state.pending;
-  if (!text && !images.length && !files.length) return;
+  // Composeur vide pendant une exécution : le bouton sert à l'arrêter (tâche sélectionnée).
+  if (!text && !images.length && !files.length) return state.busy ? stop() : undefined;
   if (!state.keyConfigured) return openSettings();
 
   const o = opts();
@@ -106,6 +106,8 @@ export async function send() {
       ...(o.projectId ? { projectId: o.projectId } : {}),
     };
   }
+  // Conversation déjà en cours d'exécution : la question démarre une tâche parallèle.
+  const taskId = runsOf(state.current.id).length ? startTask(state.current, text || files[0]?.name || "") : undefined;
   state.current.messages.push({
     id: uid(),
     role: "user",
@@ -115,6 +117,7 @@ export async function send() {
     ...(files.length ? { files: [...files] } : {}),
     // Image de départ d'une vidéo : jamais envoyée au modèle de texte.
     ...(media && images.length ? { imageOp: true } : {}),
+    ...(taskId ? { taskId } : {}),
   });
   el.input.value = "";
   autoGrow(el.input);
@@ -138,6 +141,78 @@ export const runTurn = () => {
 
 
 // ---------------------------------------------------------------- activité, contexte, consommation
+
+// ---------------------------------------------------------------- tâches dans une conversation
+
+/** Crée une tâche (sous-ensemble du fil) et renvoie son identifiant. */
+function startTask(conv: Conversation, text: string): string {
+  const now = Date.now();
+  const id = uid();
+  (conv.tasks ??= []).push({
+    id,
+    title: text.replace(/\s+/g, " ").trim().slice(0, 60) || t("taskUntitled"),
+    status: "running",
+    createdAt: now,
+    updatedAt: now,
+    fromIndex: conv.messages.length,
+  });
+  return id;
+}
+
+/** Statut enregistré d'une tâche (sans effet pour le fil principal). */
+function setTaskStatus(conv: Conversation, run: RunState, status: NonNullable<Conversation["tasks"]>[number]["status"]) {
+  const task = run.taskId ? conv.tasks?.find((x) => x.id === run.taskId) : undefined;
+  if (task) Object.assign(task, { status, updatedAt: Date.now() });
+}
+
+/**
+ * Prépare une exécution : son message de départ (le dernier du fil), sa tâche, et le contexte
+ * qu'elle verra — tout le fil, sauf le travail en cours des autres exécutions.
+ */
+function startRun(conv: Conversation): RunState {
+  const trigger = conv.messages[conv.messages.length - 1];
+  const others = runsOf(conv.id);
+  const run = newRun(conv.id, trigger?.taskId);
+  if (trigger) run.own.add(trigger.id);
+  for (const m of conv.messages) if (!others.some((r) => r.own.has(m.id))) run.context.add(m.id);
+  setTaskStatus(conv, run, "running");
+  // La nouvelle tâche devient la tâche suivie (barre d'activité, Échap).
+  state.selectedRun.set(conv.id, run.id);
+  return run;
+}
+
+/**
+ * Ajoute un message produit par une exécution juste après son dernier message : chaque tâche
+ * reste un bloc contigu du fil, ce qui garde un historique valide pour l'API (appels d'outils
+ * suivis de leurs résultats) même quand plusieurs tâches écrivent en même temps.
+ */
+function place(conv: Conversation, run: RunState, msg: Message) {
+  if (run.taskId) msg.taskId = run.taskId;
+  let i = conv.messages.length - 1;
+  while (i >= 0 && !run.own.has(conv.messages[i].id)) i--;
+  conv.messages.splice(i < 0 ? conv.messages.length : i + 1, 0, msg);
+  run.own.add(msg.id);
+}
+
+/** Dernier message produit par une exécution. */
+function lastOwn(conv: Conversation, run: RunState): Message | undefined {
+  for (let i = conv.messages.length - 1; i >= 0; i--) if (run.own.has(conv.messages[i].id)) return conv.messages[i];
+  return undefined;
+}
+
+/** Fil vu par une exécution : son contexte de départ et ses propres messages (compaction recalée). */
+function apiView(conv: Conversation, run: RunState, exclude?: Message): Conversation {
+  const keep = (m: Message) => m !== exclude && (run.context.has(m.id) || run.own.has(m.id));
+  const messages = conv.messages.filter(keep);
+  const compaction = conv.compaction && { ...conv.compaction, upto: conv.messages.slice(0, conv.compaction.upto).filter(keep).length };
+  return { ...conv, messages, compaction };
+}
+
+/** Libellé d'une exécution : la tâche, sinon la conversation. */
+export function runTitle(run: RunState, conv?: Conversation): string {
+  const task = run.taskId ? conv?.tasks?.find((x) => x.id === run.taskId) : undefined;
+  return task?.title ?? conv?.title ?? "";
+}
 
 // ---------------------------------------------------------------- exécutions parallèles
 
@@ -199,17 +274,25 @@ function beginRun(conv: Conversation) {
 
 /** Fin d'une exécution : prévient si elle a tourné en arrière-plan. */
 function endRun(conv: Conversation, run: RunState) {
-  if (!shown(conv) && run.lastRun) {
+  state.runs.delete(run.id);
+  if (state.selectedRun.get(conv.id) === run.id) state.selectedRun.delete(conv.id);
+  if (run.lastRun) state.lastRuns.set(conv.id, run.lastRun);
+  // Arrière-plan : autre conversation, ou autre tâche de la conversation affichée.
+  if (run.lastRun && (!shown(conv) || run.taskId || runsOf(conv.id).length)) {
     const text = run.lastRun.text();
-    toast(t("bgRunDone", { title: conv.title, text }), run.lastRun.kind === "error");
+    toast(t("bgRunDone", { title: runTitle(run, conv), text }), run.lastRun.kind === "error");
+  }
+  if (shown(conv)) {
+    updateComposerState();
+    renderActivity();
   }
   syncTicker();
   runsChanged();
 }
 
-/** La conversation n'est plus suivie en mémoire une fois l'exécution enregistrée. */
+/** La conversation n'est plus suivie en mémoire une fois toutes ses exécutions terminées. */
 function forgetLive(conv: Conversation) {
-  if (state.live.get(conv.id) === conv && !runFor(conv.id)?.busy) state.live.delete(conv.id);
+  if (state.live.get(conv.id) === conv && !runsOf(conv.id).length) state.live.delete(conv.id);
 }
 
 function setActivity(run: RunState, phase: string, detail?: string, extra: Partial<Activity> = {}) {
@@ -220,7 +303,7 @@ function setActivity(run: RunState, phase: string, detail?: string, extra: Parti
   } else {
     Object.assign(a, extra);
   }
-  if (state.current?.id === run.convId) renderActivity();
+  if (state.current?.id === run.convId && runFor(run.convId) === run) renderActivity();
   runsChanged();
 }
 
@@ -297,8 +380,8 @@ export function renderUsage() {
 
 el.ctxMeter.addEventListener("click", async () => {
   const c = state.current;
-  if (!c || state.busy || !c.messages.length) return;
-  const run = ensureRun(c.id);
+  if (!c || runsOf(c.id).length || !c.messages.length) return;
+  const run = newRun(c.id);
   run.busy = { requestId: "", msgId: "", stopped: false };
   run.activity = { phase: "", since: Date.now(), runStart: Date.now(), step: 0, maxSteps: 0 };
   updateComposerState();
@@ -310,6 +393,7 @@ el.ctxMeter.addEventListener("click", async () => {
   } finally {
     run.busy = null;
     run.activity = null;
+    state.runs.delete(run.id);
     updateComposerState();
     renderConversation();
     renderSidebar();
@@ -324,9 +408,14 @@ function recordUsage(conv: Conversation, model: string, u: Usage, extra: boolean
   }
 }
 
-/** Résume l'historique pour libérer le contexte ; les messages restent affichés. */
+/**
+ * Résume l'historique pour libérer le contexte ; les messages restent affichés. Seulement quand
+ * l'exécution est seule dans la conversation : le résumé couvre alors tout le fil (tâches
+ * terminées comprises), dont les blocs sont complets.
+ */
 async function compact(conv: Conversation, run: RunState) {
   setActivity(run, t("compactingContext"), t("compactionDetail"));
+  const upto = conv.messages.length;
   const messages: ApiMessage[] = toApiMessages(conv, sysPrompt(conv));
   if (messages[messages.length - 1]?.role === "tool") messages.push({ role: "assistant", content: "(Pause.)" });
   messages.push({ role: "user", content: COMPACT_PROMPT() });
@@ -347,7 +436,7 @@ async function compact(conv: Conversation, run: RunState) {
     },
   );
   if (failed || !summary.trim()) throw new Error(failed || t("compactedEmpty"));
-  conv.compaction = { summary: summary.trim(), upto: conv.messages.length, at: Date.now() };
+  conv.compaction = { summary: summary.trim(), upto, at: Date.now() };
   await saveConv(conv);
 }
 
@@ -355,6 +444,8 @@ const shouldCompact = (conv: Conversation) => {
   const pctLimit = state.settings.autoCompactPercent;
   const max = maxContext(conv.model);
   if (!pctLimit || !max || conv.messages.length < 4) return false;
+  // Plusieurs tâches en cours : pas de compaction (leurs blocs sont inachevés).
+  if (runsOf(conv.id).length > 1) return false;
   if (conv.compaction && conv.compaction.upto >= conv.messages.length - 1) return false;
   const ctx = contextTokens(conv, () => toApiMessages(conv, sysPrompt(conv)));
   return ctx.tokens >= (max * pctLimit) / 100;
@@ -366,7 +457,7 @@ const shouldCompact = (conv: Conversation) => {
 async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools: Awaited<ReturnType<typeof api.toolDefinitions>>): Promise<boolean> {
   const requestId = uid();
   if (run.busy) Object.assign(run.busy, { requestId, msgId: msg.id });
-  const messages = toApiMessages({ ...conv, messages: conv.messages.filter((m) => m !== msg) }, sysPrompt(conv));
+  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv));
   const e2ee = !!modelInfo(conv.model)?.e2ee;
   setActivity(run, e2ee ? t("verifyingEnclave") : t("sendingRequest"), conv.model);
   let ok = true;
@@ -453,7 +544,7 @@ async function streamCompare(conv: Conversation, run: RunState, msg: Message, mo
   if (run.busy && !run.busy.extra) run.busy.extra = [requestId];
   const cmp: NonNullable<Message["compare"]> = { model, content: "" };
   msg.compare = cmp;
-  const messages = toApiMessages({ ...conv, messages: conv.messages.filter((m) => m !== msg) }, sysPrompt(conv));
+  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv));
   try {
     await api.chat(
       requestId,
@@ -598,7 +689,9 @@ function notifyAttention(conv: Conversation) {
 export async function runAgent() {
   const conv = state.current;
   if (!conv) return;
-  const run = ensureRun(conv.id);
+  // Une seule exécution par tâche (ou pour le fil principal).
+  if (runOfTask(conv.id, conv.messages[conv.messages.length - 1]?.taskId)) return;
+  const run = startRun(conv);
   conv.model = state.selectedModel;
   const maxSteps = conv.kind === "code" ? Math.max(5, state.settings.maxSteps || 100) : MAX_CHAT_STEPS;
   const runStart = Date.now();
@@ -635,7 +728,7 @@ export async function runAgent() {
 async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, runStart: number) {
   if (conv.projectId && findProject(conv.projectId)?.files.length) {
     // Gros projets : seuls les extraits pertinents pour la dernière question sont joints.
-    const question = [...conv.messages].reverse().find((m) => m.role === "user" && !m.auto)?.content ?? "";
+    const question = [...conv.messages].reverse().find((m) => run.own.has(m.id) && m.role === "user" && !m.auto)?.content ?? "";
     setActivity(run, t("searchingProjectFiles"));
     try {
       // Modèle E2EE : pas de recherche sémantique (la question partirait en clair).
@@ -684,7 +777,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
         }
       }
       const msg: Message = { id: uid(), role: "assistant", content: "", model: conv.model, createdAt: Date.now() };
-      conv.messages.push(msg);
+      place(conv, run, msg);
       if (run.busy) run.busy.msgId = msg.id;
       rerenderMessage(msg, true);
       // Comparaison : le second modèle répond à la même question, en parallèle (sans outils).
@@ -710,7 +803,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
         // Réponse finale… ou action annoncée sans être exécutée : relance automatique.
         if (conv.kind === "code" && state.settings.autoContinue && nudges < MAX_AUTO_CONTINUE && looksUnfinished(msg.content)) {
           nudges++;
-          conv.messages.push({ id: uid(), role: "user", content: AUTO_CONTINUE_TEXT(), createdAt: Date.now(), auto: true });
+          place(conv, run, { id: uid(), role: "user", content: AUTO_CONTINUE_TEXT(), createdAt: Date.now(), auto: true });
           if (shown(conv)) renderConversation();
           continue;
         }
@@ -743,7 +836,8 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
     run.activity = null;
     for (const resolve of run.approvals.values()) resolve("deny");
     run.approvals.clear();
-    const last = conv.messages[conv.messages.length - 1];
+    setTaskStatus(conv, run, outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped");
+    const last = lastOwn(conv, run);
     if (last) rerenderMessage(last, true);
     updateComposerState();
     renderActivity();
@@ -786,10 +880,10 @@ export async function runMediaJob(
   job: (requestId: string, msg: Message, run: RunState) => Promise<() => string>,
 ): Promise<Message | null> {
   const conv = state.current;
-  if (!conv || state.busy) return null;
-  const run = ensureRun(conv.id);
+  if (!conv || runOfTask(conv.id, conv.messages[conv.messages.length - 1]?.taskId)) return null;
+  const run = startRun(conv);
   const msg: Message = { id: uid(), role: "assistant", content: "", model, createdAt: Date.now() };
-  conv.messages.push(msg);
+  place(conv, run, msg);
   const requestId = uid();
   const runStart = Date.now();
   run.busy = { requestId, msgId: msg.id, stopped: false };
@@ -823,6 +917,7 @@ export async function runMediaJob(
   run.busy = null;
   run.activity = null;
   releaseSlot();
+  setTaskStatus(conv, run, outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped");
   rerenderMessage(msg, true);
   updateComposerState();
   renderActivity();
@@ -979,7 +1074,10 @@ el.composer.addEventListener("submit", (e) => {
   e.preventDefault();
   send();
 });
-el.input.addEventListener("input", () => autoGrow(el.input));
+el.input.addEventListener("input", () => {
+  autoGrow(el.input);
+  if (state.busy) updateComposerState();
+});
 el.input.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.isComposing) return;
   const mod = e.ctrlKey || e.metaKey;

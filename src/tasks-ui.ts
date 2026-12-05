@@ -6,7 +6,7 @@ import { icons } from "./ui";
 import { fmtDuration } from "./usage";
 import { currentLang, onLangChange, t } from "./i18n";
 import { openConversation } from "./sidebar";
-import { stopAll, stopRun } from "./run";
+import { runTitle, stopAll, stopRun } from "./run";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -28,8 +28,14 @@ function sortedRuns(): RunState[] {
   return activeRuns().sort((a, b) => rank(a) - rank(b) || (a.activity?.runStart ?? a.startedAt) - (b.activity?.runStart ?? b.startedAt));
 }
 
-function titleOf(id: string) {
+function convTitle(id: string) {
   return convOf(id)?.title || state.convs.find((c) => c.id === id)?.title || t("newConversation");
+}
+
+/** Conversation, puis tâche (exécution parallèle dans la même conversation). */
+function titleOf(r: RunState) {
+  const conv = convTitle(r.convId);
+  return r.taskId ? `${conv} › ${runTitle(r, convOf(r.convId))}` : conv;
 }
 
 function kindOf(id: string) {
@@ -47,7 +53,7 @@ function metaText(r: RunState) {
 const plural = (n: number, one: string, many: string) => (n === 1 ? t(one) : t(many, { n }));
 
 function rowHtml(r: RunState) {
-  const id = escapeHtml(r.convId);
+  const id = escapeHtml(r.id);
   const waiting = isWaiting(r);
   const cls = `task-row${waiting ? " waiting" : ""}${r.queued ? " queued" : ""}${state.current?.id === r.convId ? " current" : ""}`;
   const a = r.activity;
@@ -64,10 +70,10 @@ function rowHtml(r: RunState) {
   const open = waiting
     ? `<button type="button" class="btn-primary sm" data-task="open">${escapeHtml(t("taskApproveIn"))}</button>`
     : `<button type="button" class="btn-ghost sm" data-task="open">${escapeHtml(t("taskOpen"))}</button>`;
-  return `<div class="${cls}" data-conv="${id}">
+  return `<div class="${cls}" data-run="${id}">
     <span class="task-dot"></span>
     <div class="task-main">
-      <div class="task-head"><span class="task-title">${escapeHtml(titleOf(r.convId))}</span><span class="task-kind">${escapeHtml(t(kindOf(r.convId)))}</span>${status}</div>
+      <div class="task-head"><span class="task-title">${escapeHtml(titleOf(r))}</span><span class="task-kind">${escapeHtml(t(kindOf(r.convId)))}</span>${status}</div>
       ${phase ? `<div class="task-phase">${phase}</div>` : ""}
       <div class="task-meta" data-meta>${escapeHtml(metaText(r))}</div>
     </div>
@@ -92,12 +98,12 @@ function renderPanel(runs: RunState[]) {
     currentLang(),
     armed,
     state.current?.id ?? "",
-    ...runs.map((r) => [r.convId, r.queued, r.approvals.size, r.activity?.phase, r.activity?.detail, titleOf(r.convId), kindOf(r.convId)].join("\u0001")),
+    ...runs.map((r) => [r.id, r.queued, r.approvals.size, r.activity?.phase, r.activity?.detail, titleOf(r), kindOf(r.convId)].join("\u0001")),
   ].join("\u0002");
   if (sig === lastSig) {
     // Rien n'a changé hormis le temps : on ne touche qu'aux durées (les clics restent fiables).
     for (const r of runs) {
-      const meta = panel.querySelector<HTMLElement>(`.task-row[data-conv="${CSS.escape(r.convId)}"] [data-meta]`);
+      const meta = panel.querySelector<HTMLElement>(`.task-row[data-run="${CSS.escape(r.id)}"] [data-meta]`);
       if (meta) meta.textContent = metaText(r);
     }
     return;
@@ -143,11 +149,17 @@ export function closeTasksPanel(): boolean {
   return true;
 }
 
-async function openRun(convId: string, waiting: boolean) {
+async function openRun(run: RunState, waiting: boolean) {
   toggleTasksPanel(false);
-  if (state.current?.id !== convId) await openConversation(convId);
-  // Les cartes d'approbation sont rendues dans le fil : on amène la première à l'écran.
-  if (waiting) document.querySelector(".tool.pending")?.scrollIntoView({ block: "center" });
+  // La tâche ouverte devient la tâche suivie (barre d'activité, Échap).
+  state.selectedRun.set(run.convId, run.id);
+  if (state.current?.id !== run.convId) await openConversation(run.convId);
+  else window.dispatchEvent(new Event("venice:runs"));
+  const block = run.taskId ? document.querySelector(`.task-block[data-task="${CSS.escape(run.taskId)}"]`) : null;
+  // Les cartes d'approbation sont rendues dans le fil : on amène la première (de la tâche) à l'écran.
+  const pending = (block ?? document).querySelector(".tool.pending");
+  if (waiting && pending) pending.scrollIntoView({ block: "center" });
+  else block?.scrollIntoView({ block: "start" });
 }
 
 btn.addEventListener("click", () => toggleTasksPanel());
@@ -167,10 +179,10 @@ panel.addEventListener("click", (e) => {
     renderTasks();
     return;
   }
-  const convId = target.closest<HTMLElement>(".task-row")?.dataset.conv;
-  const run = convId ? state.runs.get(convId) : undefined;
-  if (!convId || !run) return;
-  if (action === "open") openRun(convId, isWaiting(run));
+  const runId = target.closest<HTMLElement>(".task-row")?.dataset.run;
+  const run = runId ? state.runs.get(runId) : undefined;
+  if (!run) return;
+  if (action === "open") openRun(run, isWaiting(run));
   else if (action === "stop") stopRun(run);
 });
 
