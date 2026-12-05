@@ -25,6 +25,9 @@ static REQUIRED: AtomicBool = AtomicBool::new(false);
 static MAY_CREATE: AtomicBool = AtomicBool::new(false);
 /// Clé en mémoire, pour ne pas solliciter le trousseau à chaque écriture.
 static KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// Clé devenue disponible après coup (trousseau déverrouillé après le démarrage) : les fichiers
+/// restés en clair sont à rechiffrer (voir `take_reseal_pending`).
+static RESEAL_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn is_sealed(data: &[u8]) -> bool {
     data.starts_with(MAGIC)
@@ -93,7 +96,16 @@ pub fn set_enabled(on: bool) -> R<()> {
         key(true)?;
     }
     ENABLED.store(on, Ordering::SeqCst);
+    // L'appelant convertit lui-même les fichiers (`reseal_all`) : plus de rechiffrement en attente.
+    RESEAL_PENDING.store(false, Ordering::SeqCst);
     Ok(())
+}
+
+/// Un rechiffrement est-il en attente (clé obtenue après coup par `encode`) ? Renvoie `true` une
+/// seule fois, et seulement si le chiffrement est toujours actif : un rechiffrement avec le
+/// chiffrement désactivé déchiffrerait tout.
+pub fn take_reseal_pending() -> bool {
+    RESEAL_PENDING.swap(false, Ordering::SeqCst) && enabled()
 }
 
 pub fn enabled() -> bool {
@@ -191,8 +203,12 @@ pub fn encode(plain: &[u8]) -> R<Vec<u8>> {
         let k = key(MAY_CREATE.load(Ordering::SeqCst))
             .map_err(|e| format!("{KEY_UNAVAILABLE} ({e})"))?
             .ok_or(KEY_UNAVAILABLE)?;
-        // Clé enfin disponible : les écritures suivantes sont chiffrées directement.
-        ENABLED.store(true, Ordering::SeqCst);
+        // Clé enfin disponible : les écritures suivantes sont chiffrées directement, et les
+        // fichiers restés en clair le seront à la prochaine opération du stockage, sans attendre
+        // le prochain démarrage (appelé ici sous le verrou du stockage : pas de rechiffrement direct).
+        if !ENABLED.swap(true, Ordering::SeqCst) {
+            RESEAL_PENDING.store(true, Ordering::SeqCst);
+        }
         *LAST_ERROR.lock().unwrap() = None;
         k
     } else {
@@ -209,6 +225,27 @@ fn seal_checked(plain: &[u8], k: &[u8; 32]) -> R<Vec<u8>> {
         return Err("Vérification du chiffrement échouée".into());
     }
     Ok(sealed)
+}
+
+/// Les tests qui modifient l'état global (clé en cache, chiffrement actif/exigé), ici comme dans
+/// `storage`, s'exécutent l'un après l'autre sous ce verrou et le remettent à zéro.
+#[cfg(test)]
+pub(crate) static TEST_STATE: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_reset() {
+    ENABLED.store(false, Ordering::SeqCst);
+    set_required(false, false);
+    *KEY.lock().unwrap() = None;
+    *LAST_ERROR.lock().unwrap() = None;
+    RESEAL_PENDING.store(false, Ordering::SeqCst);
+}
+
+/// Tests : clé en cache (sans trousseau) et chiffrement actif ou non.
+#[cfg(test)]
+pub(crate) fn test_set_key(k: Option<[u8; 32]>, enabled: bool) {
+    *KEY.lock().unwrap() = k;
+    ENABLED.store(enabled, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -282,15 +319,10 @@ mod tests {
         assert!(check_candidate(&a, &probes, || Some(b)).is_ok());
     }
 
-    /// Les tests qui modifient l'état global (clé en cache, chiffrement actif/exigé) s'exécutent
-    /// l'un après l'autre et le remettent à zéro.
-    static STATE: Mutex<()> = Mutex::new(());
+    use super::TEST_STATE as STATE;
 
     fn reset() {
-        ENABLED.store(false, Ordering::SeqCst);
-        set_required(false, false);
-        *KEY.lock().unwrap() = None;
-        *LAST_ERROR.lock().unwrap() = None;
+        test_reset();
     }
 
     /// Trousseau utilisable ici ? (absent du conteneur de test sans session D-Bus).
@@ -338,6 +370,42 @@ mod tests {
         // `may_create` n'a de sens que si le chiffrement est exigé.
         set_required(false, true);
         assert!(!MAY_CREATE.load(Ordering::SeqCst));
+        reset();
+    }
+
+    /// N5 (b) : clé obtenue après le démarrage (trousseau déverrouillé plus tard) ; les fichiers
+    /// restés en clair n'étaient rechiffrés qu'au lancement suivant. Un rechiffrement est demandé
+    /// une seule fois, et jamais quand le chiffrement a été désactivé entre-temps.
+    #[test]
+    fn key_available_later_requests_one_reseal() {
+        let _g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        reset();
+        set_required(true, false);
+        // Clé toujours absente : écriture refusée, rien à rechiffrer.
+        assert!(encode(b"secret").is_err());
+        assert!(!take_reseal_pending());
+        // Trousseau déverrouillé : l'écriture suivante est chiffrée et demande un rechiffrement.
+        *KEY.lock().unwrap() = Some([9u8; 32]);
+        assert!(is_sealed(&encode(b"secret").unwrap()));
+        assert!(take_reseal_pending());
+        assert!(!take_reseal_pending(), "demandé une seule fois");
+        // Chiffrement déjà actif : aucune nouvelle demande.
+        assert!(is_sealed(&encode(b"x").unwrap()));
+        assert!(!take_reseal_pending());
+        // Demande en attente puis chiffrement désactivé : abandonnée (sinon tout serait déchiffré).
+        ENABLED.store(false, Ordering::SeqCst);
+        encode(b"x").unwrap();
+        ENABLED.store(false, Ordering::SeqCst);
+        assert!(!take_reseal_pending());
+        // Activation explicite (`reseal_all` suit) : la demande en attente est soldée.
+        set_required(true, false);
+        encode(b"x").unwrap();
+        set_enabled(true).unwrap();
+        assert!(!take_reseal_pending());
+        // Chiffrement non exigé : écriture en clair, aucune demande.
+        reset();
+        assert_eq!(encode(b"x").unwrap(), b"x");
+        assert!(!take_reseal_pending());
         reset();
     }
 
