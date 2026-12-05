@@ -360,10 +360,43 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> R<()> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {e}", tmp.display()));
     }
-    fs::rename(&tmp, path).map_err(|e| {
+    retry_transient(|| fs::rename(&tmp, path)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
     })
+}
+
+/// Nombre maximal de nouvelles tentatives après un échec passager (voir `retry_transient`) :
+/// délais de 2, 4, 8… ms, soit au plus ~250 ms d'attente au total.
+const TRANSIENT_RETRIES: u32 = 7;
+
+/// Échec passager propre à Windows : un fichier remplacé par renommage (`write_atomic`) pendant
+/// qu'un autre fil l'ouvre est brièvement « en attente de suppression » ; l'ouvrir ou le
+/// remplacer de nouveau échoue alors avec ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32)
+/// ou ERROR_LOCK_VIOLATION (33). Jamais passager ailleurs : un refus d'accès y est définitif.
+fn is_transient(e: &std::io::Error) -> bool {
+    cfg!(windows) && (e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+/// Exécute `op`, avec quelques nouvelles tentatives bornées après un échec passager (Windows).
+/// Un vrai refus d'accès persiste au-delà des tentatives et son erreur est renvoyée telle quelle.
+fn retry_transient<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delay = std::time::Duration::from_millis(2);
+    for _ in 0..TRANSIENT_RETRIES {
+        match op() {
+            Err(e) if is_transient(&e) => {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            res => return res,
+        }
+    }
+    op()
+}
+
+/// Lecture d'un fichier du stockage, robuste à une écriture atomique concurrente (Windows).
+fn read_stored(path: &Path) -> std::io::Result<Vec<u8>> {
+    retry_transient(|| fs::read(path))
 }
 
 /// Crée un nouveau fichier (jamais un fichier existant ni un lien) ; 0600 sous Unix.
@@ -397,7 +430,7 @@ fn write_secret_json<T: Serialize>(path: &Path, v: &T) -> R<()> {
 }
 
 fn read_secret(path: &Path) -> R<Vec<u8>> {
-    crate::vault::decode(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    crate::vault::decode(read_stored(path).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
 /// Fichiers contenant des données personnelles.
@@ -420,7 +453,7 @@ fn secret_files(app: &AppHandle) -> R<Vec<PathBuf>> {
 /// Le fichier commence-t-il par l'en-tête des données chiffrées ?
 fn is_sealed_file(p: &Path) -> bool {
     let mut head = [0u8; 8];
-    let n = fs::File::open(p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    let n = retry_transient(|| fs::File::open(p)).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
     crate::vault::is_sealed(&head[..n])
 }
 
@@ -453,7 +486,7 @@ fn read_samples(paths: &[PathBuf]) -> R<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut last_err = None;
     for p in paths {
-        match fs::read(p) {
+        match read_stored(p) {
             Ok(b) => out.push(b),
             Err(e) => last_err = Some(format!("{}: {e}", p.display())),
         }
@@ -546,7 +579,7 @@ fn lock_storage_for(app: &AppHandle) -> std::sync::MutexGuard<'static, ()> {
 fn reseal_paths(paths: Vec<PathBuf>, want: bool) -> R<usize> {
     let mut n = 0;
     for p in paths {
-        let raw = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let raw = read_stored(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if crate::vault::is_sealed(&raw) == want {
             continue;
         }
@@ -573,7 +606,7 @@ fn check_id(id: &str) -> R<()> {
 
 pub fn load_settings(app: &AppHandle) -> R<Settings> {
     let path = settings_path(app)?;
-    match fs::read(&path) {
+    match read_stored(&path) {
         Ok(bytes) => {
             let mut s: Settings = serde_json::from_slice(&bytes).unwrap_or_default();
             migrate_settings(&mut s);
@@ -612,7 +645,7 @@ fn rebuild_index(app: &AppHandle) -> R<Vec<ConversationSummary>> {
 
 fn read_index(app: &AppHandle) -> R<Vec<ConversationSummary>> {
     let path = index_path(app)?;
-    match fs::read(&path) {
+    match read_stored(&path) {
         // Index absent : reconstruction. Index chiffré illisible : erreur (jamais de réécriture).
         Err(_) => rebuild_index(app),
         Ok(raw) => match serde_json::from_slice(&crate::vault::decode(raw)?) {
@@ -745,7 +778,7 @@ fn workspaces_path(app: &AppHandle) -> R<PathBuf> {
 pub fn load_workspaces(app: &AppHandle) -> Vec<String> {
     let raw: Vec<String> = workspaces_path(app)
         .ok()
-        .and_then(|p| fs::read(p).ok())
+        .and_then(|p| read_stored(&p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     // Les anciennes versions enregistraient `\\?\C:\…` sous Windows.
@@ -790,7 +823,7 @@ fn usage_path(app: &AppHandle) -> R<PathBuf> {
 pub fn load_usage(app: &AppHandle) -> UsageLog {
     usage_path(app)
         .ok()
-        .and_then(|p| fs::read(p).ok())
+        .and_then(|p| read_stored(&p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
@@ -943,7 +976,7 @@ pub fn backup_entries(app: &AppHandle) -> R<Vec<(String, Vec<u8>)>> {
     for rel in rels {
         if let Some((path, secret)) = backup_target(app, &rel)? {
             if path.is_file() {
-                let bytes = if secret { read_secret(&path)? } else { fs::read(&path).map_err(|e| e.to_string())? };
+                let bytes = if secret { read_secret(&path)? } else { read_stored(&path).map_err(|e| e.to_string())? };
                 out.push((rel, bytes));
             }
         }
@@ -1150,7 +1183,7 @@ fn ssh_hosts_path(app: &AppHandle) -> R<PathBuf> {
 pub fn load_ssh_hosts(app: &AppHandle) -> Vec<crate::ssh::SshHost> {
     ssh_hosts_path(app)
         .ok()
-        .and_then(|p| fs::read(p).ok())
+        .and_then(|p| read_stored(&p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
@@ -1745,6 +1778,50 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Régression (CI Windows) : lire un fichier pendant qu'un autre fil le remplace par
+    /// renommage échouait parfois en « Accès refusé » (os error 5). Nouvelles tentatives bornées,
+    /// seulement sous Windows ; un refus d'accès persistant reste une erreur.
+    #[test]
+    fn transient_windows_errors_are_retried_but_bounded() {
+        use std::io::{Error, ErrorKind};
+        let calls = std::cell::Cell::new(0u32);
+        // Échec passager puis succès.
+        let res = retry_transient(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(42) }
+        });
+        if cfg!(windows) {
+            assert_eq!(res.unwrap(), 42);
+            assert_eq!(calls.get(), 3);
+        } else {
+            // Ailleurs, un refus d'accès n'est jamais passager : aucune nouvelle tentative.
+            assert_eq!(res.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(calls.get(), 1);
+        }
+        // Refus d'accès persistant : renvoyé tel quel, après un nombre borné de tentatives.
+        calls.set(0);
+        let started = std::time::Instant::now();
+        let err = retry_transient(|| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            Err(Error::from_raw_os_error(if cfg!(windows) { 32 } else { 13 }))
+        })
+        .unwrap_err();
+        assert!(err.raw_os_error().is_some());
+        assert_eq!(calls.get(), if cfg!(windows) { TRANSIENT_RETRIES + 1 } else { 1 });
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Autres erreurs (fichier absent) : jamais retentées.
+        calls.set(0);
+        let err = retry_transient(|| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            Err(Error::from(ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!((err.kind(), calls.get()), (ErrorKind::NotFound, 1));
+        assert!(read_stored(Path::new("/chemin/absent/venice.json")).is_err());
+    }
+
+    /// Lit avec `read_stored`, le même assistant que l'application : sous Windows, une lecture
+    /// concurrente d'un renommage peut échouer passagèrement (voir `retry_transient`).
     #[test]
     fn concurrent_atomic_writes_never_corrupt() {
         let dir = ensure_dir(std::env::temp_dir().join(format!("venice-race-{}", uuid::Uuid::new_v4().simple()))).unwrap();
@@ -1757,14 +1834,14 @@ mod tests {
                         // Contenu long et propre à chaque écriture : un mélange serait du JSON invalide.
                         let body = serde_json::json!({ "t": t, "i": i, "pad": "x".repeat(4096 * (t + 1)) });
                         write_atomic(&file, &serde_json::to_vec(&body).unwrap()).unwrap();
-                        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                        let v: Value = serde_json::from_slice(&read_stored(&file).unwrap()).unwrap();
                         assert!(v["pad"].as_str().is_some());
                     }
                 })
             })
             .collect();
         handles.into_iter().for_each(|h| h.join().unwrap());
-        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let v: Value = serde_json::from_slice(&read_stored(&file).unwrap()).unwrap();
         let t = v["t"].as_u64().unwrap() as usize;
         assert_eq!(v["pad"].as_str().unwrap().len(), 4096 * (t + 1));
         // Aucun temporaire laissé derrière.
