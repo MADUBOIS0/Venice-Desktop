@@ -57,9 +57,13 @@ const GIT_GUARD_EXIT: i32 = 46;
 ///   (`pwd -P`, même inode que `.`) est vérifié à nouveau. Le dossier courant ne bouge plus
 ///   ensuite : l'opération porte sur `md_b`, nom relatif sans `/`.
 /// - `md_same NOM FD` : après ouverture de NOM sur FD, NOM n'est pas un lien et désigne le même
-///   fichier que le descripteur (`/dev/fd/FD`, quand il existe). Un lien permuté entre la
-///   vérification et l'ouverture est ainsi détecté avant toute lecture ou écriture du contenu ;
-///   sous Linux, l'écriture passe par `/dev/fd/FD`, qui rouvre le fichier vérifié lui-même.
+///   fichier que le descripteur. Sous Linux, `/dev/fd/FD` est un lien vers le fichier ouvert
+///   (`-ef`) ; ailleurs (macOS, BSD : `/dev/fd/FD` est un périphérique de fdescfs, `-ef` y est
+///   toujours faux), `md_ino` compare « périphérique:inode » du descripteur (`stat` sur l'entrée
+///   standard : `stat -f` des BSD, `stat -c … -` de GNU) et du nom. Sans aucun des deux, refus.
+///   Un lien permuté entre la vérification et l'ouverture est ainsi détecté avant toute lecture
+///   ou écriture du contenu ; sous Linux, l'écriture passe par `/dev/fd/FD`, qui rouvre le
+///   fichier vérifié lui-même.
 const SH_GUARD: &str = r#"md_real() {
   case "$1" in /*) ;; *) return 1;; esac
   if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; [ ! -e "$1" ] || [ "$md_v" -ef "$1" ]; return; fi
@@ -121,9 +125,29 @@ md_enter() {
   case "$md_h" in "$md_R"|"$md_R"/*) ;; *) md_deny;; esac
   md_h=${md_h%/}
 }
-md_same() {
-  [ ! -L "$1" ] && { [ ! -e "/dev/fd/$2" ] || [ "/dev/fd/$2" -ef "$1" ]; }
+md_num() {
+  case "$1" in *[!0-9:]*|:*|*:) return 1;; *:*) return 0;; *) return 1;; esac
 }
+md_ino() {
+  if [ -z "$md_sk" ]; then
+    if md_i=$(stat -f '%d:%i' / 2>/dev/null) && md_num "$md_i"; then md_sk=bsd
+    elif md_i=$(stat -L -c '%d:%i' / 2>/dev/null) && md_num "$md_i"; then md_sk=gnu
+    else md_sk=none; fi
+  fi
+  case "$md_sk" in
+    bsd) if [ $# -eq 0 ]; then md_i=$(stat -f '%d:%i' 2>/dev/null); else md_i=$(stat -f '%d:%i' -- "$1" 2>/dev/null); fi;;
+    gnu) if [ $# -eq 0 ]; then md_i=$(stat -L -c '%d:%i' - 2>/dev/null); else md_i=$(stat -L -c '%d:%i' -- "$1" 2>/dev/null); fi;;
+    *) return 1;;
+  esac && md_num "$md_i"
+}
+md_same() {
+  [ ! -L "$1" ] || return 1
+  if [ -L "$md_fd/$2" ]; then [ "$md_fd/$2" -ef "$1" ]; return; fi
+  md_ino 0<&"$2" || { echo 'Accès refusé : fichier ouvert impossible à vérifier (stat requis)' >&2; return 1; }
+  md_j=$md_i
+  md_ino "$1" && [ "$md_i" = "$md_j" ]
+}
+md_sk= md_fd=/dev/fd
 "#;
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -348,7 +372,7 @@ impl Target {
              if [ -L \"$md_b\" ]; then md_deny; fi\n\
              if [ ! -f \"$md_b\" ]; then echo \"n'est pas un fichier ordinaire\" >&2; exit 2; fi\n\
              {{ md_same \"$md_b\" 3 || md_deny\n\
-             if [ -L /dev/fd/3 ]; then cat > /dev/fd/3; else md_same \"$md_b\" 3 || md_deny; cat > \"$md_b\"; fi\n\
+             if [ -L \"$md_fd/3\" ]; then cat > \"$md_fd/3\"; else md_same \"$md_b\" 3 || md_deny; cat > \"$md_b\"; fi\n\
              }} 3<\"$md_b\"",
             prelude = self.guard_prelude()?
         );
@@ -707,7 +731,7 @@ mod tests {
         // Sans `realpath -m` (BusyBox, macOS) : repli sur `readlink -f`.
         // `readlink -f` de BSD/macOS (simulé ici) : pas de retour à la ligne ajouté quand le
         // chemin résolu en finit déjà par un ; « X » et « X\n » donnent alors la même sortie.
-        let bsd_readlink = "realpath() { return 1; }\nreadlink() { md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
+        let bsd_readlink = "realpath() { return 1; }\nreadlink() { [ -e \"$3\" ] || return 1; md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
                             case \"$md_b\" in *'\n') printf '%s' \"$md_b\";; *) printf '%s\\n' \"$md_b\";; esac; }\n";
         for prefix in ["", "realpath() { return 1; }\n", bsd_readlink] {
             let guard = |p: &str| {
@@ -738,21 +762,45 @@ mod tests {
         std::fs::write(dir.join("secret"), "dehors").unwrap();
         std::os::unix::fs::symlink("src", root.join("lien")).unwrap();
         let root_s = root.display().to_string();
-        let run = |body: &str| {
-            let script = format!("MD_ROOT={}\n{SH_GUARD}{body}", quote(&root_s));
+        let run_with = |prefix: &str, suffix: &str, body: &str| {
+            let script = format!("{prefix}MD_ROOT={}\n{SH_GUARD}{suffix}{body}", quote(&root_s));
             let o = std::process::Command::new("sh").arg("-c").arg(script).output().unwrap();
+            if !o.stderr.is_empty() {
+                eprintln!("{body} : {}", String::from_utf8_lossy(&o.stderr));
+            }
             (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())
         };
+        let run = |body: &str| run_with("", "", body);
         let a = quote(&format!("{root_s}/lien/a.txt"));
         // Dossier réel : `src`, pas le lien ; nom relatif `a.txt`.
         assert_eq!(run(&format!("md_enter {a}\nprintf '%s|%s' \"${{md_h#\"$md_R\"}}\" \"$md_b\"")), (Some(0), "/src|a.txt".into()));
         assert_eq!(run(&format!("md_enter {} d\nprintf '%s' \"$md_b\"", quote(&format!("{root_s}/lien")))), (Some(0), ".".into()));
-        assert_eq!(run(&format!("md_enter {a}\n{{ md_same a.txt 3 && cat <&3; }} 3<a.txt")), (Some(0), "dedans".into()));
-        // Permuté après l'ouverture : lien vers l'extérieur, puis autre fichier au même nom.
-        let swapped = format!("md_enter {a}\n{{ mv a.txt a.old; ln -s ../../secret a.txt; md_same a.txt 3 || md_deny; cat <&3; }} 3<a.txt");
-        assert_eq!(run(&swapped).0, Some(GUARD_EXIT));
-        let replaced = format!("md_enter {a}\n{{ rm a.txt; mv a.old a.txt; md_same a.txt 3 || md_deny; cat <&3; }} 3<../../secret");
-        assert_eq!(run(&replaced).0, Some(GUARD_EXIT));
+        // Identité du descripteur : native (lien `/dev/fd` de Linux, ou `stat` sous macOS/BSD),
+        // puis, là où GNU stat existe, macOS simulé (`/dev/fd` sans liens, `stat -f` des BSD)
+        // et GNU stat sans `/dev/fd`.
+        let no_fd = "md_fd=/md-sans-dev-fd\n";
+        let bsd_stat = "stat() { [ \"$1\" = -f ] || return 1; md_f=$2; shift 2; [ \"$1\" != -- ] || shift; \
+                        if [ $# -eq 0 ]; then command stat -L -c \"$md_f\" -; else command stat -c \"$md_f\" -- \"$1\"; fi; }\n";
+        let gnu_stat = std::process::Command::new("stat").args(["-c", "%i", "/"]).output().is_ok_and(|o| o.status.success());
+        let mut variants = vec![("", "")];
+        if gnu_stat {
+            variants.extend([(bsd_stat, no_fd), ("", no_fd)]);
+        }
+        for (prefix, suffix) in variants {
+            let run = |body: &str| run_with(prefix, suffix, body);
+            assert_eq!(run(&format!("md_enter {a}\n{{ md_same a.txt 3 && cat <&3; }} 3<a.txt")), (Some(0), "dedans".into()), "{prefix}{suffix}");
+            // Permuté après l'ouverture : lien vers l'extérieur, puis autre fichier au même nom.
+            let swapped = format!("md_enter {a}\n{{ mv a.txt a.old; ln -s ../../secret a.txt; md_same a.txt 3 || md_deny; cat <&3; }} 3<a.txt");
+            assert_eq!(run(&swapped), (Some(GUARD_EXIT), String::new()), "{prefix}{suffix}");
+            std::fs::remove_file(root.join("src/a.txt")).unwrap();
+            std::fs::rename(root.join("src/a.old"), root.join("src/a.txt")).unwrap();
+            // Descripteur ouvert sur un autre fichier que celui du nom (vrai fichier, pas un lien).
+            let replaced = format!("md_enter {a}\n{{ md_same a.txt 3 || md_deny; cat <&3; }} 3<../../secret");
+            assert_eq!(run(&replaced), (Some(GUARD_EXIT), String::new()), "{prefix}{suffix}");
+        }
+        // Ni lien `/dev/fd` ni `stat` utilisable : refus, jamais de lecture non vérifiée.
+        let no_stat = run_with("stat() { return 1; }\n", no_fd, &format!("md_enter {a}\n{{ md_same a.txt 3 || md_deny; cat <&3; }} 3<a.txt"));
+        assert_eq!(no_stat, (Some(GUARD_EXIT), String::new()));
         // Le dossier vérifié devient un lien vers l'extérieur juste avant `cd -P` : refusé.
         let dir_swap = format!(
             "cd() {{ mv {src} {src}.reel && ln -s {out} {src}; command cd \"$@\"; }}\nmd_enter {a}\necho atteint",
@@ -792,7 +840,7 @@ mod tests {
         let d = dir.join("d");
         std::fs::create_dir_all(d.join("ailleurs/hooks")).unwrap();
         std::fs::write(d.join(".git"), format!("gitdir: {}\n", d.join("ailleurs").display())).unwrap();
-        let bsd_readlink = "realpath() { return 1; }\nreadlink() { md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
+        let bsd_readlink = "realpath() { return 1; }\nreadlink() { [ -e \"$3\" ] || return 1; md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
                             case \"$md_b\" in *'\n') printf '%s' \"$md_b\";; *) printf '%s\\n' \"$md_b\";; esac; }\n";
         for prefix in ["", "realpath() { return 1; }\n", bsd_readlink] {
             let write = |root: &std::path::Path, p: &str| {
@@ -805,7 +853,6 @@ mod tests {
                 "crochets/pre-commit",
                 "crochets/nouveau/x",
                 "reglages.ini",
-                "crochet.sh",
                 "depot/config",
                 "depot/hooks/post-checkout",
                 "src/../crochets/x",
@@ -818,6 +865,14 @@ mod tests {
                 "src/.git/config",
             ] {
                 assert_eq!(write(&a, p), Some(GIT_GUARD_EXIT), "a : {p} ({prefix:?})");
+            }
+            // Lien cassé vers un hook à créer : `realpath -m` le résout (refus .git, 46) ; le
+            // `readlink -f` des BSD/macOS (realpath(3)) échoue sur un lien cassé, et md_guard
+            // refuse alors le chemin invérifiable (45). Seul compte le refus de l'écriture.
+            let dangling = write(&a, "crochet.sh");
+            assert!(matches!(dangling, Some(GUARD_EXIT | GIT_GUARD_EXIT)), "a : crochet.sh ({prefix:?}) : {dangling:?}");
+            if prefix.is_empty() && cfg!(target_os = "linux") {
+                assert_eq!(dangling, Some(GIT_GUARD_EXIT));
             }
             for p in ["src/main.rs", ".gitignore", ".github/workflows/ci.yml", "nouveau/x", "git/config", "a.git/b", "docs/.gitkeep"] {
                 assert_eq!(write(&a, p), Some(0), "a : {p} ({prefix:?})");
