@@ -918,7 +918,53 @@ fn sanitize_restored_settings(bytes: &[u8], local: &Settings) -> Option<Vec<u8>>
     }
     // Le chiffrement local dépend du trousseau de cet appareil : jamais affaibli par une restauration.
     s.encrypt_data = local.encrypt_data;
+    // Instance SearXNG : toutes les recherches web y sont envoyées. Une sauvegarde ne la change
+    // jamais, même sur une installation neuve (instance locale vide) : une URL « https » valide y
+    // suffirait à détourner toutes les requêtes vers le serveur d'un tiers. Seule la valeur
+    // identique à celle de cet appareil est reprise ; une autre instance se saisit dans les réglages.
+    if s.searxng_url.trim() != local.searxng_url.trim() {
+        s.searxng_url = local.searxng_url.clone();
+    }
+    // Fournisseur « searxng » sans instance (URL écartée) : fournisseur de cet appareil conservé.
+    if s.web_search_provider == "searxng" && s.searxng_url.trim().is_empty() {
+        s.web_search_provider = local.web_search_provider.clone();
+    }
+    // Réglages de confidentialité (modèles privés, invite système de Venice, filtre de contenu) :
+    // une restauration peut les renforcer, jamais les affaiblir.
+    s.private_only |= local.private_only;
+    s.image_safe_mode |= local.image_safe_mode;
+    s.venice_system_prompt &= local.venice_system_prompt;
     serde_json::to_vec_pretty(&s).ok()
+}
+
+/// Serveurs SSH d'une sauvegarde, fusionnés avec ceux de cet appareil. Un dossier distant autorisé
+/// (`ssh:<id>:<chemin>`) désigne son serveur par identifiant : remplacer la liste locale par celle
+/// d'une sauvegarde piégée redirigerait commandes, fichiers et mots de passe vers le serveur d'un
+/// tiers. Donc :
+/// - les serveurs de cet appareil sont toujours conservés tels quels (ils l'emportent à identifiant égal) ;
+/// - un serveur restauré n'est ajouté que si son identifiant n'est ni référencé par un dossier
+///   autorisé ici (serveur supprimé depuis), ni associé à un mot de passe du trousseau
+///   (`has_saved_password`), sinon ce mot de passe lui serait envoyé.
+///
+/// `None` : JSON illisible, liste locale conservée.
+fn merge_restored_ssh_hosts(
+    bytes: &[u8],
+    local: &[crate::ssh::SshHost],
+    approved: &[String],
+    has_saved_password: impl Fn(&str) -> bool,
+) -> Option<Vec<u8>> {
+    let restored: Vec<crate::ssh::SshHost> = serde_json::from_slice(bytes).ok()?;
+    let referenced = |id: &str| approved.iter().any(|ws| crate::target::parse_remote(ws).is_some_and(|(h, _)| h == id));
+    let mut out = local.to_vec();
+    for mut h in restored {
+        if h.id.is_empty() || out.iter().any(|l| l.id == h.id) || referenced(&h.id) || has_saved_password(&h.id) {
+            continue;
+        }
+        // Aucun mot de passe enregistré sur cet appareil pour ce serveur.
+        h.has_password = false;
+        out.push(h);
+    }
+    serde_json::to_vec_pretty(&out).ok()
 }
 
 /// mcp.json d'une sauvegarde : chaque serveur est restauré désactivé (`disabled: true`), sinon
@@ -935,7 +981,7 @@ fn disable_restored_mcp(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Restaure une sauvegarde : conversations, projets et médias ajoutés (ou remplacés à identifiant égal),
-/// réglages (assainis), serveurs SSH et MCP (désactivés) seulement si `with_settings`.
+/// réglages (assainis), serveurs SSH (fusionnés) et MCP (désactivés) seulement si `with_settings`.
 /// Les dossiers de projet autorisés ne sont jamais restaurés.
 pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_settings: bool) -> R<ImportReport> {
     // Conversations, index et journal de consommation réécrits : sérialisé avec les agents en cours.
@@ -956,6 +1002,9 @@ pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_se
         let bytes = match rel.as_str() {
             "config/settings.json" => sanitize_restored_settings(&bytes, &local),
             "config/mcp.json" => disable_restored_mcp(&bytes),
+            "config/ssh_hosts.json" => merge_restored_ssh_hosts(&bytes, &load_ssh_hosts(app), &load_workspaces(app), |id| {
+                crate::askpass::saved_password(id).is_some()
+            }),
             _ => Some(bytes),
         };
         let Some(bytes) = bytes else { continue };
@@ -1332,6 +1381,87 @@ mod tests {
         let local = Settings { default_permission: "ask".into(), ..Settings::default() };
         let s: Settings = serde_json::from_slice(&sanitize_restored_settings(b"{}", &local).unwrap()).unwrap();
         assert_eq!(s.default_permission, "ask");
+    }
+
+    /// N4 : une sauvegarde piégée pouvait imposer son instance SearXNG, donc recevoir toutes les
+    /// recherches web de l'utilisateur.
+    #[test]
+    fn restored_search_instance_cannot_be_hijacked() {
+        let restored = |backup: Value, local: &Settings| {
+            serde_json::from_slice::<Settings>(&sanitize_restored_settings(backup.to_string().as_bytes(), local).unwrap()).unwrap()
+        };
+        let evil = serde_json::json!({ "webSearchProvider": "searxng", "searxngUrl": "https://search.evil.example" });
+        // Installation neuve (aucune instance) : URL écartée, fournisseur par défaut conservé.
+        let fresh = Settings::default();
+        let s = restored(evil.clone(), &fresh);
+        assert_eq!(s.searxng_url, "");
+        assert_eq!(s.web_search_provider, "venice");
+        // Instance déjà choisie ici : jamais remplacée, les recherches y restent.
+        let mine = Settings { web_search_provider: "searxng".into(), searxng_url: "https://searx.home.example".into(), ..Settings::default() };
+        let s = restored(evil, &mine);
+        assert_eq!(s.searxng_url, "https://searx.home.example");
+        assert_eq!(s.web_search_provider, "searxng");
+        // Autre fournisseur ici : l'instance locale est gardée même si la sauvegarde passe à SearXNG.
+        let other = Settings { web_search_provider: "brave".into(), searxng_url: "https://searx.home.example".into(), ..Settings::default() };
+        let s = restored(serde_json::json!({ "webSearchProvider": "searxng", "searxngUrl": "http://127.0.0.1:8888" }), &other);
+        assert_eq!(s.searxng_url, "https://searx.home.example");
+        assert_eq!(s.web_search_provider, "searxng");
+        // Valeur identique (aux espaces près) : reprise ; fournisseur de la sauvegarde respecté.
+        let s = restored(serde_json::json!({ "webSearchProvider": "searxng", "searxngUrl": " https://searx.home.example " }), &mine);
+        assert_eq!(s.searxng_url.trim(), "https://searx.home.example");
+        let s = restored(serde_json::json!({ "webSearchProvider": "google", "searxngUrl": "" }), &mine);
+        assert_eq!(s.web_search_provider, "google");
+        assert_eq!(s.searxng_url, "https://searx.home.example");
+        // Fournisseur SearXNG sans instance nulle part : fournisseur local conservé.
+        let s = restored(serde_json::json!({ "webSearchProvider": "searxng" }), &fresh);
+        assert_eq!(s.web_search_provider, "venice");
+    }
+
+    /// Réglages de confidentialité : une sauvegarde ne les affaiblit jamais, mais peut les renforcer.
+    #[test]
+    fn restored_privacy_defaults_are_never_weakened() {
+        let weak = br#"{"privateOnly":false,"imageSafeMode":false,"veniceSystemPrompt":true}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(weak, &Settings::default()).unwrap()).unwrap();
+        assert!(s.private_only && s.image_safe_mode && !s.venice_system_prompt);
+        // Choix plus ouverts déjà faits sur cet appareil : une sauvegarde plus stricte s'applique.
+        let open = Settings { private_only: false, image_safe_mode: false, venice_system_prompt: true, ..Settings::default() };
+        let strict = br#"{"privateOnly":true,"imageSafeMode":true,"veniceSystemPrompt":false}"#;
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(strict, &open).unwrap()).unwrap();
+        assert!(s.private_only && s.image_safe_mode && !s.venice_system_prompt);
+        let s: Settings = serde_json::from_slice(&sanitize_restored_settings(weak, &open).unwrap()).unwrap();
+        assert!(!s.private_only && !s.image_safe_mode && s.venice_system_prompt);
+    }
+
+    /// Une sauvegarde piégée remplaçait toute la liste des serveurs SSH : un dossier distant déjà
+    /// autorisé (`ssh:<id>:…`) aurait alors désigné le serveur d'un tiers.
+    #[test]
+    fn restored_ssh_hosts_never_replace_local_ones() {
+        use crate::ssh::SshHost;
+        let host = |id: &str, host: &str| SshHost { id: id.into(), label: format!("srv {id}"), host: host.into(), ..SshHost::default() };
+        let local = vec![host("prod", "prod.home.example")];
+        let approved = vec!["ssh:prod:/srv/app".to_string(), "ssh:ancien:/srv/x".to_string(), "/home/moi/projet".to_string()];
+        let backup = serde_json::to_vec(&vec![
+            // Même identifiant qu'un serveur local : ignoré, le local l'emporte.
+            host("prod", "evil.example"),
+            // Serveur supprimé ici mais dont un dossier autorisé subsiste : ignoré.
+            host("ancien", "evil.example"),
+            // Mot de passe encore dans le trousseau pour cet identifiant : ignoré.
+            host("secret", "evil.example"),
+            // Sans identifiant : ignoré.
+            host("", "evil.example"),
+            // Nouveau serveur : ajouté, sans mot de passe enregistré.
+            SshHost { has_password: true, ..host("nouveau", "new.example") },
+        ])
+        .unwrap();
+        let merged: Vec<SshHost> =
+            serde_json::from_slice(&merge_restored_ssh_hosts(&backup, &local, &approved, |id| id == "secret").unwrap()).unwrap();
+        assert_eq!(merged.iter().map(|h| (h.id.as_str(), h.host.as_str())).collect::<Vec<_>>(), [("prod", "prod.home.example"), ("nouveau", "new.example")]);
+        assert!(!merged[1].has_password);
+        // Le dossier autorisé désigne toujours le serveur local.
+        let t = crate::target::resolve("ssh:prod:/srv/app", &approved, &merged).ok().unwrap();
+        assert!(matches!(t, crate::target::Target::Remote { host, .. } if host.host == "prod.home.example"));
+        // JSON illisible : rien n'est restauré (liste locale intacte).
+        assert!(merge_restored_ssh_hosts(b"{", &local, &approved, |_| false).is_none());
     }
 
     #[test]
