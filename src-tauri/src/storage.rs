@@ -1,5 +1,5 @@
 //! Stockage local en JSON, sans base de données ni service tiers.
-//!   <config>/settings.json
+//!   <config>/settings.json (en clair) + prompts.json (instructions et modèles, chiffrés)
 //!   <data>/conversations/<id>.json + index.json
 
 use std::fs;
@@ -443,9 +443,10 @@ fn secret_files(app: &AppHandle) -> R<Vec<PathBuf>> {
             }
         }
     }
-    let mcp = mcp_path(app)?;
-    if mcp.exists() {
-        out.push(mcp);
+    for p in [mcp_path(app)?, prompts_path(app)?] {
+        if p.exists() {
+            out.push(p);
+        }
     }
     Ok(out)
 }
@@ -556,6 +557,10 @@ fn reseal_locked(app: &AppHandle) -> R<usize> {
     if removed > 0 {
         eprintln!("stockage : {removed} fichier(s) temporaire(s) abandonné(s) supprimé(s)");
     }
+    // Instructions encore en clair dans settings.json (version antérieure) : déplacées d'abord.
+    if let Err(e) = move_private_settings(&settings_path(app)?, &prompts_path(app)?) {
+        eprintln!("réglages : instructions non déplacées ({e})");
+    }
     reseal_paths(secret_files(app)?, crate::vault::enabled())
 }
 
@@ -604,20 +609,158 @@ fn check_id(id: &str) -> R<()> {
     }
 }
 
-pub fn load_settings(app: &AppHandle) -> R<Settings> {
-    let path = settings_path(app)?;
-    match read_stored(&path) {
-        Ok(bytes) => {
-            let mut s: Settings = serde_json::from_slice(&bytes).unwrap_or_default();
-            migrate_settings(&mut s);
-            Ok(s)
-        }
-        Err(_) => Ok(Settings::default()),
+/// Partie personnelle des réglages (instructions système, modèles de messages) : du texte souvent
+/// privé, gardé à part dans `<config>/prompts.json`, chiffré comme les conversations. Le reste de
+/// `settings.json` reste en clair : il est lu au démarrage avant la clé (dont le réglage
+/// « chiffrement » lui-même) et ne doit jamais en dépendre.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PrivateSettings {
+    /// Ancien champ (normalement vide après la migration des réglages).
+    system_prompt: String,
+    system_prompts: Vec<SystemPrompt>,
+    prompt_templates: Vec<SystemPrompt>,
+}
+
+impl PrivateSettings {
+    fn is_empty(&self) -> bool {
+        self.system_prompt.trim().is_empty() && self.system_prompts.is_empty() && self.prompt_templates.is_empty()
     }
 }
 
+/// La partie personnelle a été illisible au moins une fois depuis le lancement (clé absente) :
+/// l'interface peut détenir des réglages chargés sans elle (voir `write_settings_at`).
+static PRIVATE_WAS_UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn prompts_path(app: &AppHandle) -> R<PathBuf> {
+    Ok(ensure_dir(app.path().app_config_dir().map_err(|e| e.to_string())?)?.join("prompts.json"))
+}
+
+/// Sépare les réglages : partie en clair (sans instructions ni modèles) et partie personnelle.
+fn split_settings(s: &Settings) -> (Settings, PrivateSettings) {
+    let mut plain = s.clone();
+    let private = PrivateSettings {
+        system_prompt: std::mem::take(&mut plain.system_prompt),
+        system_prompts: std::mem::take(&mut plain.system_prompts),
+        prompt_templates: std::mem::take(&mut plain.prompt_templates),
+    };
+    (plain, private)
+}
+
+/// Ajoute la partie personnelle aux réglages lus. Des instructions encore présentes en clair
+/// (version antérieure, retour à une version antérieure, ou clé absente lors de l'écriture) sont
+/// gardées et complétées par celles du fichier à part (identifiants absents des premières).
+fn merge_private(s: &mut Settings, p: PrivateSettings) {
+    fn union(list: &mut Vec<SystemPrompt>, more: Vec<SystemPrompt>) {
+        for x in more {
+            if !list.iter().any(|y| y.id == x.id) {
+                list.push(x);
+            }
+        }
+    }
+    union(&mut s.system_prompts, p.system_prompts);
+    union(&mut s.prompt_templates, p.prompt_templates);
+    if s.system_prompt.trim().is_empty() {
+        s.system_prompt = p.system_prompt;
+    }
+}
+
+/// Partie personnelle sur disque. `Ok(None)` : absente, ou corrompue (rien à préserver).
+/// `Err` : chiffrée mais illisible (clé absente du trousseau…) ; elle ne doit alors jamais être
+/// écrasée, la clé pouvant revenir.
+fn read_private(path: &Path) -> R<Option<PrivateSettings>> {
+    let raw = match read_stored(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    Ok(serde_json::from_slice(&crate::vault::decode(raw)?).ok())
+}
+
+/// Réglages lus de `settings` (en clair) et `prompts` (partie personnelle). Partie personnelle
+/// illisible : erreur si `strict` (sauvegarde : jamais de réglages amputés exportés), sinon
+/// réglages sans elle (démarrage avec un trousseau verrouillé : l'application reste utilisable).
+fn read_settings_at(settings: &Path, prompts: &Path, strict: bool) -> R<Settings> {
+    let mut s: Settings = read_stored(settings).ok().map(|b| serde_json::from_slice(&b).unwrap_or_default()).unwrap_or_default();
+    match read_private(prompts) {
+        Ok(Some(p)) => merge_private(&mut s, p),
+        Ok(None) => {}
+        Err(e) if strict => return Err(e),
+        Err(_) => PRIVATE_WAS_UNREADABLE.store(true, std::sync::atomic::Ordering::SeqCst),
+    }
+    migrate_settings(&mut s);
+    Ok(s)
+}
+
+/// Écrit les réglages : partie personnelle via `write_secret` (chiffrée si le chiffrement est
+/// actif, jamais en clair s'il est exigé), le reste en clair. Sous le verrou du stockage.
+fn write_settings_at(settings: &Path, prompts: &Path, s: &Settings) -> R<()> {
+    let (plain, mut private) = split_settings(s);
+    let existing = read_private(prompts);
+    // Partie personnelle illisible plus tôt dans cette session (trousseau verrouillé au démarrage,
+    // déverrouillé depuis) : l'interface a pu charger des réglages sans elle et les renvoyer tels
+    // quels. Les réglages reçus complètent alors la partie existante au lieu de la remplacer
+    // (jamais de perte ; une suppression faite dans cette session peut réapparaître au lancement
+    // suivant, où l'interface voit de nouveau tout).
+    if PRIVATE_WAS_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        if let Ok(Some(old)) = &existing {
+            let mut merged = Settings {
+                system_prompt: std::mem::take(&mut private.system_prompt),
+                system_prompts: std::mem::take(&mut private.system_prompts),
+                prompt_templates: std::mem::take(&mut private.prompt_templates),
+                ..Settings::default()
+            };
+            merge_private(
+                &mut merged,
+                PrivateSettings {
+                    system_prompt: old.system_prompt.clone(),
+                    system_prompts: old.system_prompts.clone(),
+                    prompt_templates: old.prompt_templates.clone(),
+                },
+            );
+            private = split_settings(&merged).1;
+        }
+    }
+    match existing {
+        // Partie chiffrée illisible : jamais remplacée (ses instructions seraient perdues). Les
+        // réglages reçus ont été lus sans elle ; en ajouter d'autres attend le retour de la clé.
+        Err(e) if !private.is_empty() => {
+            return Err(format!("Instructions et modèles de messages chiffrés illisibles, non modifiés : {e}"));
+        }
+        Err(_) => {}
+        Ok(None) if private.is_empty() => {}
+        Ok(existing) => {
+            if let Err(e) = write_secret_json(prompts, &private) {
+                // Clé indisponible et aucune partie à part encore : comportement antérieur
+                // (instructions dans settings.json), sans perte ; déplacées dès que la clé revient.
+                return if existing.is_none() { write_json(settings, s) } else { Err(e) };
+            }
+        }
+    }
+    write_json(settings, &plain)
+}
+
+/// Instructions encore présentes dans `settings` (écrites par une version antérieure) : déplacées
+/// dans la partie personnelle. `settings.json` illisible : laissé tel quel (jamais remplacé par
+/// les valeurs par défaut).
+fn move_private_settings(settings: &Path, prompts: &Path) -> R<()> {
+    let Ok(on_disk) = read_stored(settings).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Settings>(&b).map_err(|_| ())) else {
+        return Ok(());
+    };
+    if split_settings(&on_disk).1.is_empty() {
+        return Ok(());
+    }
+    write_settings_at(settings, prompts, &read_settings_at(settings, prompts, true)?)
+}
+
+/// Réglages, avec la partie personnelle si elle est lisible.
+pub fn load_settings(app: &AppHandle) -> R<Settings> {
+    read_settings_at(&settings_path(app)?, &prompts_path(app)?, false)
+}
+
 pub fn save_settings(app: &AppHandle, s: &Settings) -> R<()> {
-    write_json(&settings_path(app)?, s)
+    let _lock = lock_storage_for(app);
+    write_settings_at(&settings_path(app)?, &prompts_path(app)?, s)
 }
 
 fn index_path(app: &AppHandle) -> R<PathBuf> {
@@ -976,7 +1119,15 @@ pub fn backup_entries(app: &AppHandle) -> R<Vec<(String, Vec<u8>)>> {
     for rel in rels {
         if let Some((path, secret)) = backup_target(app, &rel)? {
             if path.is_file() {
-                let bytes = if secret { read_secret(&path)? } else { read_stored(&path).map_err(|e| e.to_string())? };
+                let bytes = if rel == "config/settings.json" {
+                    // Réglages complets, avec la partie personnelle (prompts.json n'est jamais une
+                    // entrée de sauvegarde) ; illisible : sauvegarde refusée plutôt qu'amputée.
+                    serde_json::to_vec_pretty(&read_settings_at(&path, &prompts_path(app)?, true)?).map_err(|e| e.to_string())?
+                } else if secret {
+                    read_secret(&path)?
+                } else {
+                    read_stored(&path).map_err(|e| e.to_string())?
+                };
                 out.push((rel, bytes));
             }
         }
@@ -1151,7 +1302,15 @@ pub fn restore_entries(app: &AppHandle, entries: Vec<(String, Vec<u8>)>, with_se
         };
         // Contenu illisible ou refusé : non restauré, ni compté.
         let Some(bytes) = bytes else { continue };
-        if secret { write_secret(&path, &bytes)? } else { write_atomic(&path, &bytes)? }
+        if rel == "config/settings.json" {
+            // Partie personnelle (instructions, modèles) écrite à part, chiffrée.
+            let s: Settings = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            write_settings_at(&path, &prompts_path(app)?, &s)?;
+        } else if secret {
+            write_secret(&path, &bytes)?
+        } else {
+            write_atomic(&path, &bytes)?
+        }
         match dir {
             Some("conversations") => report.conversations += 1,
             Some("projects") => report.projects += 1,
@@ -1528,6 +1687,8 @@ mod tests {
             "data/workspaces.json",
             "config/workspaces.json",
             "config/MCP.json",
+            // Partie personnelle des réglages : restaurée seulement via settings.json, jamais directement.
+            "config/prompts.json",
             "secrets/x.json",
             "settings.json",
             "",
@@ -1818,6 +1979,119 @@ mod tests {
         .unwrap_err();
         assert_eq!((err.kind(), calls.get()), (ErrorKind::NotFound, 1));
         assert!(read_stored(Path::new("/chemin/absent/venice.json")).is_err());
+    }
+
+    /// N5 (c) : instructions système et modèles de messages sortis de settings.json (en clair),
+    /// écrits à part et chiffrés ; le reste des réglages reste lisible sans la clé.
+    #[test]
+    fn prompts_are_sealed_apart_from_settings() {
+        let _g = crate::vault::TEST_STATE.lock().unwrap_or_else(|p| p.into_inner());
+        crate::vault::test_reset();
+        let unreadable = |on: bool| PRIVATE_WAS_UNREADABLE.store(on, std::sync::atomic::Ordering::SeqCst);
+        unreadable(false);
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-prompts-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let (settings, prompts) = (dir.join("settings.json"), dir.join("prompts.json"));
+        let prompt = |id: &str, text: &str| SystemPrompt { id: id.into(), name: id.into(), text: text.into() };
+        let mine = Settings {
+            theme: "dark".into(),
+            default_prompt: "p1".into(),
+            system_prompts: vec![prompt("p1", "Mon dossier médical confidentiel")],
+            prompt_templates: vec![prompt("t1", "Modèle très personnel")],
+            ..Settings::default()
+        };
+        let plain_text = |p: &Path| String::from_utf8_lossy(&fs::read(p).unwrap()).into_owned();
+        let k = [6u8; 32];
+
+        // Chiffrement actif : settings.json sans les textes, prompts.json chiffré, relecture complète.
+        crate::vault::test_set_key(Some(k), true);
+        write_settings_at(&settings, &prompts, &mine).unwrap();
+        assert!(!plain_text(&settings).contains("confidentiel") && !plain_text(&settings).contains("personnel"));
+        assert!(is_sealed_file(&prompts));
+        let back = read_settings_at(&settings, &prompts, true).unwrap();
+        assert_eq!((back.system_prompts.clone(), back.prompt_templates.clone()), (mine.system_prompts.clone(), mine.prompt_templates.clone()));
+        assert_eq!((back.theme.as_str(), back.default_prompt.as_str()), ("dark", "p1"));
+        // Tout supprimer : la partie à part est bien vidée (pas de résurrection).
+        write_settings_at(&settings, &prompts, &Settings { system_prompts: vec![], prompt_templates: vec![], ..mine.clone() }).unwrap();
+        assert!(read_settings_at(&settings, &prompts, true).unwrap().system_prompts.is_empty());
+        write_settings_at(&settings, &prompts, &mine).unwrap();
+
+        // Clé absente (trousseau verrouillé au démarrage) : réglages lisibles sans les instructions,
+        // erreur en mode strict (sauvegarde).
+        crate::vault::test_reset();
+        crate::vault::set_required(true, false);
+        let sealed_before = fs::read(&prompts).unwrap();
+        let locked = read_settings_at(&settings, &prompts, false).unwrap();
+        assert_eq!(locked.theme, "dark");
+        assert!(locked.system_prompts.is_empty() && locked.prompt_templates.is_empty());
+        assert!(read_settings_at(&settings, &prompts, true).is_err());
+        // Réglages enregistrés sans les instructions (ex. thème changé) : partie chiffrée intacte.
+        write_settings_at(&settings, &prompts, &Settings { theme: "light".into(), ..locked.clone() }).unwrap();
+        assert_eq!(fs::read(&prompts).unwrap(), sealed_before);
+        // Nouvelle instruction alors que la partie chiffrée est illisible : refus, rien d'écrasé.
+        let settings_before = fs::read(&settings).unwrap();
+        assert!(write_settings_at(&settings, &prompts, &Settings { system_prompts: vec![prompt("p2", "x")], ..locked }).is_err());
+        assert_eq!(fs::read(&prompts).unwrap(), sealed_before);
+        assert_eq!(fs::read(&settings).unwrap(), settings_before);
+        // La clé revient : tout est là, thème compris.
+        crate::vault::test_set_key(Some(k), true);
+        let back = read_settings_at(&settings, &prompts, true).unwrap();
+        assert_eq!(back.theme, "light");
+        assert_eq!(back.system_prompts, mine.system_prompts);
+        // … mais l'interface a gardé les réglages chargés sans elles et les renvoie (thème changé,
+        // puis une instruction ajoutée) : les instructions existantes ne sont jamais écrasées.
+        assert!(PRIVATE_WAS_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst));
+        let stale = Settings { theme: "blue".into(), system_prompts: vec![], prompt_templates: vec![], ..mine.clone() };
+        write_settings_at(&settings, &prompts, &stale).unwrap();
+        let back = read_settings_at(&settings, &prompts, true).unwrap();
+        assert_eq!((back.theme.as_str(), back.system_prompts.clone(), back.prompt_templates.clone()), ("blue", mine.system_prompts.clone(), mine.prompt_templates.clone()));
+        write_settings_at(&settings, &prompts, &Settings { system_prompts: vec![prompt("p2", "nouvelle")], ..stale }).unwrap();
+        let ids: Vec<String> = read_settings_at(&settings, &prompts, true).unwrap().system_prompts.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["p2", "p1"]);
+        unreadable(false);
+
+        // Version antérieure : instructions dans settings.json, déplacées et chiffrées.
+        fs::remove_file(&prompts).unwrap();
+        fs::write(&settings, serde_json::to_vec(&mine).unwrap()).unwrap();
+        move_private_settings(&settings, &prompts).unwrap();
+        assert!(!plain_text(&settings).contains("confidentiel"));
+        assert!(is_sealed_file(&prompts));
+        assert_eq!(read_settings_at(&settings, &prompts, true).unwrap().prompt_templates, mine.prompt_templates);
+        // Rien à déplacer, ou settings.json illisible : fichiers laissés tels quels.
+        let before = fs::read(&settings).unwrap();
+        move_private_settings(&settings, &prompts).unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), before);
+        fs::write(&settings, b"{corrompu").unwrap();
+        move_private_settings(&settings, &prompts).unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), b"{corrompu");
+        // Ancien champ unique : migré et jamais laissé en clair.
+        fs::remove_file(&prompts).unwrap();
+        fs::write(&settings, br#"{"systemPrompt":"Ancienne instruction intime","theme":"dark"}"#).unwrap();
+        move_private_settings(&settings, &prompts).unwrap();
+        assert!(!plain_text(&settings).contains("intime"));
+        assert_eq!(read_settings_at(&settings, &prompts, true).unwrap().system_prompts[0].text, "Ancienne instruction intime");
+
+        // Retour à une version antérieure puis nouvelle instruction en clair : réunies à la lecture.
+        let mut s: Settings = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        s.system_prompts = vec![prompt("p9", "écrite par l'ancienne version")];
+        fs::write(&settings, serde_json::to_vec(&s).unwrap()).unwrap();
+        let ids: Vec<String> = read_settings_at(&settings, &prompts, true).unwrap().system_prompts.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["p9", "defaut"]);
+
+        // Clé indisponible et aucune partie à part encore : comportement antérieur (settings.json), sans perte.
+        fs::remove_file(&prompts).unwrap();
+        crate::vault::test_reset();
+        crate::vault::set_required(true, false);
+        write_settings_at(&settings, &prompts, &mine).unwrap();
+        assert!(!prompts.exists());
+        assert_eq!(read_settings_at(&settings, &prompts, true).unwrap().system_prompts, mine.system_prompts);
+        // Chiffrement désactivé par l'utilisateur : partie à part en clair, comme les conversations.
+        crate::vault::test_reset();
+        write_settings_at(&settings, &prompts, &mine).unwrap();
+        assert!(!is_sealed_file(&prompts) && !plain_text(&settings).contains("confidentiel"));
+        assert_eq!(read_settings_at(&settings, &prompts, true).unwrap().system_prompts, mine.system_prompts);
+        crate::vault::test_reset();
+        unreadable(false);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Lit avec `read_stored`, le même assistant que l'application : sous Windows, une lecture
