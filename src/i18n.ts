@@ -572,7 +572,7 @@ const DICT: Record<string, Entry> = {
   // ---------------------------------------------------------------- mises à jour
   updateAvailable: { fr: "est disponible (vous avez", en: "is available (you have" },
   installRestart: { fr: "Installer et redémarrer", en: "Install and restart" },
-  downloadWord: { fr: "Télécharger", en: "Download" },
+  openReleasePage: { fr: "Ouvrir la page de la release", en: "Open the release page" },
   whatsNew: { fr: "Nouveautés", en: "What's new" },
   skipVersion: { fr: "Ignorer cette version", en: "Skip this version" },
   waitForTask: { fr: "Attendez la fin de la tâche en cours avant d'installer la mise à jour.", en: "Wait for the current task to finish before installing the update." },
@@ -676,7 +676,7 @@ const DICT: Record<string, Entry> = {
   updates: { fr: "Mises à jour", en: "Updates" },
   checkUpdates: { fr: "Vérifier au démarrage si une nouvelle version est publiée sur GitHub", en: "Check at startup whether a new version is published on GitHub" },
   checkNow: { fr: "Vérifier maintenant", en: "Check now" },
-  updateOnlyRequest: { fr: "Seule requête : api.github.com/repos/r0mish/Venice-Desktop/releases/latest, sans identifiant.", en: "Only request: api.github.com/repos/r0mish/Venice-Desktop/releases/latest, with no identifier." },
+  updateOnlyRequest: { fr: "Seule requête : api.github.com/repos/MADUBOIS0/Venice-Desktop/releases/latest, sans identifiant.", en: "Only request: api.github.com/repos/MADUBOIS0/Venice-Desktop/releases/latest, with no identifier." },
   advanced: { fr: "Avancé", en: "Advanced" },
   apiUrl: { fr: "URL de l'API", en: "API URL" },
   apiUrlDesc: { fr: "Compatible avec un serveur auto-hébergé exposant l'API OpenAI (vLLM, Ollama, llama.cpp…), par ex. http://localhost:11434/v1. HTTP autorisé seulement sur localhost. Images, voix et recherche intégrée nécessitent l'API Venice.", en: "Compatible with a self-hosted server exposing the OpenAI API (vLLM, Ollama, llama.cpp…), e.g. http://localhost:11434/v1. HTTP is only allowed on localhost. Images, voice and built-in search require the Venice API." },

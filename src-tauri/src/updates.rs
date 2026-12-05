@@ -1,12 +1,21 @@
-//! Détection des nouvelles versions publiées sur GitHub (aucune installation
-//! automatique : l'utilisateur télécharge l'installateur proposé).
+//! Détection des nouvelles versions publiées sur GitHub. Aucune installation ici :
+//! l'installation automatique (signée) passe par le plugin updater, et seulement si une clé
+//! publique a été fournie à la compilation (voir `updater_pubkey` dans `lib.rs`).
 
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
 
-const REPO: &str = "r0mish/Venice-Desktop";
+/// Dépôt d'où sont publiées les versions de ce fork (et non le dépôt amont) : un build du
+/// fork ne doit proposer que des binaires publiés par le fork.
+const REPO: &str = "MADUBOIS0/Venice-Desktop";
+
+/// Seules les pages et fichiers de release de `REPO` sont proposés à l'ouverture.
+fn release_link(url: &str) -> Option<String> {
+    let prefix = format!("https://github.com/{REPO}/releases/");
+    url.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(&prefix)).map(|_| url.to_owned())
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +77,7 @@ pub async fn check() -> Result<UpdateInfo, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|a| Some((a["name"].as_str()?.to_owned(), a["browser_download_url"].as_str()?.to_owned())))
+        .filter_map(|a| Some((a["name"].as_str()?.to_owned(), release_link(a["browser_download_url"].as_str()?)?)))
         .collect();
     let asset = preferred_assets()
         .into_iter()
@@ -77,7 +86,10 @@ pub async fn check() -> Result<UpdateInfo, String> {
         available: !latest.is_empty() && parse_version(&latest) > parse_version(&current),
         current,
         latest,
-        release_url: v["html_url"].as_str().unwrap_or_default().to_owned(),
+        release_url: v["html_url"]
+            .as_str()
+            .and_then(release_link)
+            .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest")),
         asset_name: asset.as_ref().map(|a| a.0.clone()),
         asset_url: asset.map(|a| a.1),
         notes: v["body"].as_str().unwrap_or_default().to_owned(),
@@ -94,5 +106,17 @@ mod tests {
         assert!(parse_version("1.0.0") > parse_version("0.99.0"));
         assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3));
         assert!(parse_version("0.2.0") <= parse_version("0.2.0"));
+    }
+
+    #[test]
+    fn only_fork_release_links_are_kept() {
+        let ok = format!("https://github.com/{REPO}/releases/tag/v1.0.0");
+        assert_eq!(release_link(&ok).as_deref(), Some(ok.as_str()));
+        assert!(release_link("https://github.com/madubois0/venice-desktop/releases/download/v1/a.msi").is_some());
+        assert!(release_link("https://github.com/r0mish/Venice-Desktop/releases/tag/v1.0.0").is_none());
+        assert!(release_link("https://evil.example/MADUBOIS0/Venice-Desktop/releases/").is_none());
+        assert!(release_link("http://github.com/MADUBOIS0/Venice-Desktop/releases/x").is_none());
+        assert!(release_link("https://github.com/MADUBOIS0/Venice-Desktop-evil/releases/x").is_none());
+        assert!(release_link("").is_none());
     }
 }
