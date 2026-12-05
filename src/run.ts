@@ -14,7 +14,7 @@ import { guessRisk, renderConversation, rerenderMessage, scrollBottom } from "./
 import { renderAttachments } from "./attachments";
 import { openSettings } from "./settings-ui";
 import { checkBudget } from "./budget";
-import { locale, t } from "./i18n";
+import { locale, onLangChange, t } from "./i18n";
 
 const MAX_CHAT_STEPS = 15;
 const MAX_AUTO_CONTINUE = 2;
@@ -153,12 +153,12 @@ export function renderActivity() {
     el.activity.className = "activity busy";
     el.activity.innerHTML = `<span class="pulse"></span><strong>${escapeHtml(a.phase)}${wait}</strong>${
       a.detail ? `<span class="act-detail">${escapeHtml(a.detail)}</span>` : ""
-    }<span class="act-meta">${fmtDuration(now - a.since)} · total ${fmtDuration(now - a.runStart)}${step}</span><span class="act-hint">${t("stopHint")}</span>`;
+    }<span class="act-meta">${fmtDuration(now - a.since)} · ${t("totalWord")} ${fmtDuration(now - a.runStart)}${step}</span><span class="act-hint">${t("stopHint")}</span>`;
     el.activity.hidden = false;
   } else if (done) {
     const icon = done.kind === "done" ? "✓" : done.kind === "stopped" ? "■" : "⚠";
     el.activity.className = `activity ${done.kind}`;
-    el.activity.innerHTML = `<span class="act-icon">${icon}</span><span>${escapeHtml(done.text)}</span>${
+    el.activity.innerHTML = `<span class="act-icon">${icon}</span><span>${escapeHtml(done.text())}</span>${
       done.canContinue ? `<button type="button" class="btn-primary sm" data-continue>${t("continueWord")}</button>` : ""
     }`;
     el.activity.hidden = false;
@@ -166,6 +166,9 @@ export function renderActivity() {
     el.activity.hidden = true;
   }
 }
+
+// Bilan du dernier tour (« Terminé en … ») redessiné dans la nouvelle langue.
+onLangChange(renderActivity);
 
 el.activity.addEventListener("click", (e) => {
   if (!(e.target as HTMLElement).closest("[data-continue]") || state.busy) return;
@@ -446,7 +449,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
         } catch (e) {
           // Modification impossible (texte introuvable…) : on renvoie l'erreur au modèle sans déranger l'utilisateur.
           tc.status = "error";
-          tc.result = `Erreur : ${errMsg(e)}`;
+          tc.result = t("toolError", { msg: errMsg(e) });
           rerenderMessage(msg, true);
           continue;
         }
@@ -487,7 +490,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       tc.status = out.isError ? "error" : "done";
       if (out.diff) tc.diff = out.diff;
     } catch (e) {
-      tc.result = `Erreur : ${errMsg(e)}`;
+      tc.result = t("toolError", { msg: errMsg(e) });
       tc.status = "error";
     }
     rerenderMessage(msg, true);
@@ -547,13 +550,13 @@ export async function runAgent() {
 
   renderConversation();
   await saveCurrent();
-  let outcome: Omit<RunOutcome, "convId"> = { kind: "done", text: "", canContinue: false };
+  let outcome: Omit<RunOutcome, "convId"> = { kind: "done", text: () => "", canContinue: false };
   let steps = 0;
   let nudges = 0;
   try {
     for (let step = 1; ; step++) {
       if (step > maxSteps) {
-        outcome = { kind: "limit", text: `${t("stepLimit")} ${maxSteps} ${t("stepLimitSuffix")}`, canContinue: true };
+        outcome = { kind: "limit", text: () => `${t("stepLimit")} ${maxSteps} ${t("stepLimitSuffix")}`, canContinue: true };
         break;
       }
       steps = step;
@@ -581,11 +584,12 @@ export async function runAgent() {
       await saveCurrent();
       renderUsage();
       if (!ok) {
+        const error = msg.error;
         outcome = run.busy?.stopped || msg.cancelled
-          ? { kind: "stopped", text: t("stoppedOnRequest"), canContinue: true }
-          : msg.error?.startsWith(t("truncatedReply"))
-            ? { kind: "truncated", text: t("truncatedTitle"), canContinue: true }
-            : { kind: "error", text: `${t("errorInterrupted")} ${msg.error ?? t("unknown")}`, canContinue: true };
+          ? { kind: "stopped", text: () => t("stoppedOnRequest"), canContinue: true }
+          : error?.startsWith(t("truncatedReply"))
+            ? { kind: "truncated", text: () => t("truncatedTitle"), canContinue: true }
+            : { kind: "error", text: () => `${t("errorInterrupted")} ${error ?? t("unknown")}`, canContinue: true };
         break;
       }
       if (!msg.toolCalls?.length) {
@@ -600,21 +604,25 @@ export async function runAgent() {
       }
       const res = await runToolCalls(conv, run, msg);
       if (res === "denied") {
-        outcome = { kind: "denied", text: t("pausedRefused"), canContinue: false };
+        outcome = { kind: "denied", text: () => t("pausedRefused"), canContinue: false };
         break;
       }
       if (res === "stopped") {
-        outcome = { kind: "stopped", text: t("stoppedOnRequest"), canContinue: true };
+        outcome = { kind: "stopped", text: () => t("stoppedOnRequest"), canContinue: true };
         break;
       }
     }
   } finally {
-    const elapsed = fmtDuration(Date.now() - runStart);
+    const elapsedMs = Date.now() - runStart;
+    const nSteps = steps;
+    const stepsText = () => `${nSteps} ${nSteps > 1 ? t("stepsWord") : t("stepWord")}`;
     if (outcome.kind === "done") {
       const u = conversationUsage(conv, state.settings);
-      outcome.text = `${t("doneIn")} ${elapsed} · ${steps} ${steps > 1 ? t("stepsWord") : t("stepWord")} · ${fmtTokens(u.promptTokens + u.completionTokens)} ${t("tokensInConversation")}`;
+      const tokens = u.promptTokens + u.completionTokens;
+      outcome.text = () => `${t("doneIn")} ${fmtDuration(elapsedMs)} · ${stepsText()} · ${fmtTokens(tokens)} ${t("tokensInConversation")}`;
     } else {
-      outcome.text += ` (${elapsed}, ${steps} ${steps > 1 ? t("stepsWord") : t("stepWord")})`;
+      const base = outcome.text;
+      outcome.text = () => `${base()} (${fmtDuration(elapsedMs)}, ${stepsText()})`;
     }
     run.lastRun = { ...outcome, convId: conv.id };
     run.busy = null;
@@ -656,13 +664,13 @@ export function imageSize(info: ModelInfo | undefined, aspect: string): Pick<Ima
 
 /**
  * Tâche de génération (image, retouche…) affichée comme une réponse : activité, arrêt, bilan.
- * `job` remplit le message et renvoie le texte du bilan.
+ * `job` remplit le message et renvoie le texte du bilan (fonction : suit la langue de l'interface).
  */
 export async function runMediaJob(
   phase: string,
   detail: string,
   model: string,
-  job: (requestId: string, msg: Message, run: RunState) => Promise<string>,
+  job: (requestId: string, msg: Message, run: RunState) => Promise<() => string>,
 ): Promise<Message | null> {
   const conv = state.current;
   if (!conv || state.busy) return null;
@@ -683,14 +691,16 @@ export async function runMediaJob(
   let outcome: Omit<RunOutcome, "convId">;
   try {
     const text = await job(requestId, msg, run);
-    outcome = { kind: "done", text: `${text} en ${fmtDuration(Date.now() - runStart)}`, canContinue: false };
+    const elapsedMs = Date.now() - runStart;
+    outcome = { kind: "done", text: () => t("doneAfter", { text: text(), duration: fmtDuration(elapsedMs) }), canContinue: false };
   } catch (e) {
     if (run.busy?.stopped) {
       msg.cancelled = true;
-      outcome = { kind: "stopped", text: t("stoppedOnRequest"), canContinue: false };
+      outcome = { kind: "stopped", text: () => t("stoppedOnRequest"), canContinue: false };
     } else {
-      msg.error = errMsg(e);
-      outcome = { kind: "error", text: `${t("failedWord")} ${msg.error}`, canContinue: false };
+      const error = errMsg(e);
+      msg.error = error;
+      outcome = { kind: "error", text: () => `${t("failedWord")} ${error}`, canContinue: false };
     }
   }
   run.lastRun = { ...outcome, convId: conv.id };
@@ -733,8 +743,12 @@ export async function runImage() {
     msg.generated = res.images;
     msg.seed = seed;
     if (res.blurred) msg.blurred = true;
-    const cost = info?.imagePrice ? ` · ${fmtCost(info.imagePrice * res.images.length)}` : "";
-    return `${res.images.length > 1 ? `${res.images.length} ${t("imagesGenerated")}` : t("imageGenerated")}${cost}${res.blurred ? ` · ${t("blurredBySafeMode")}` : ""}`;
+    const count = res.images.length;
+    const blurred = res.blurred;
+    return () => {
+      const cost = info?.imagePrice ? ` · ${fmtCost(info.imagePrice * count)}` : "";
+      return `${count > 1 ? `${count} ${t("imagesGenerated")}` : t("imageGenerated")}${cost}${blurred ? ` · ${t("blurredBySafeMode")}` : ""}`;
+    };
   });
 }
 
@@ -787,29 +801,32 @@ export async function runQueued(kind: "video" | "music") {
       }
     });
     msg.media = { ...ref, kind: kind === "video" ? "video" : "audio" };
-    return `${kind === "video" ? "Vidéo générée" : "Audio généré"}${quote ? ` · ${fmtCost(quote)}` : ""}`;
+    const finalQuote = quote;
+    return () => `${t(kind === "video" ? "videoGenerated" : "audioGenerated")}${finalQuote ? ` · ${fmtCost(finalQuote)}` : ""}`;
   });
 }
 
-const TRANSFORM_LABEL: Record<"upscale2" | "upscale4" | "background" | "edit", string> = {
-  upscale2: t("upscale2"),
-  upscale4: t("upscale4"),
-  background: t("removeBackground"),
-  edit: t("editWord"),
-};
-export type ImageOp = keyof typeof TRANSFORM_LABEL;
+// Clés i18n (et non textes) : le libellé suit la langue choisie après le chargement du module.
+const TRANSFORM_KEY = {
+  upscale2: "upscale2",
+  upscale4: "upscale4",
+  background: "removeBackground",
+  edit: "editWord",
+} as const;
+export type ImageOp = keyof typeof TRANSFORM_KEY;
+const transformLabel = (op: ImageOp) => t(TRANSFORM_KEY[op]);
 
 /** Retouche une image ; le résultat est ajouté à la conversation et renvoyé (data URL). */
 export async function runTransform(op: ImageOp, src: string, prompt = ""): Promise<string | null> {
   const conv = state.current;
   if (!conv || state.busy) return null;
-  const label = op === "edit" ? `${t("editImage")} ${prompt}` : TRANSFORM_LABEL[op];
+  const label = op === "edit" ? `${t("editImage")} ${prompt}` : transformLabel(op);
   const model = op === "edit" ? state.settings.imageEditModel || autoModel("edit") : op === "background" ? "background-remove" : "upscale";
   // L'image d'origine accompagne la demande, mais n'est jamais envoyée au modèle de texte.
   conv.messages.push({ id: uid(), role: "user", content: label, createdAt: Date.now(), images: [src], imageOp: true });
-  const msg = await runMediaJob(`${TRANSFORM_LABEL[op]}…`, op === "edit" ? model : "", model, async (requestId, m, _run) => {
+  const msg = await runMediaJob(`${transformLabel(op)}…`, op === "edit" ? model : "", model, async (requestId, m, _run) => {
     m.generated = [await api.transformImage(requestId, { op, image: src, prompt, model })];
-    return TRANSFORM_LABEL[op] === t("editWord") ? t("imageEdited") : `${TRANSFORM_LABEL[op]} : ${t("transformDone")}`;
+    return () => (op === "edit" ? t("imageEdited") : t("transformDone", { label: transformLabel(op) }));
   });
   return msg?.generated?.[0] ?? null;
 }

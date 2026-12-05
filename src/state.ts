@@ -73,7 +73,8 @@ export interface Activity {
 export interface RunOutcome {
   convId: string;
   kind: "done" | "stopped" | "error" | "limit" | "denied" | "truncated";
-  text: string;
+  /** Recalculé à chaque affichage : suit la langue de l'interface. */
+  text: () => string;
   canContinue: boolean;
 }
 

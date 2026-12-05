@@ -127,7 +127,7 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
     if (m.role === "user") {
       // Certaines API refusent un message « user » juste après des résultats d'outils.
       if (out.length && out[out.length - 1].role === "tool") {
-        out.push({ role: "assistant", content: "(Exécution interrompue.)" });
+        out.push({ role: "assistant", content: t("histInterrupted") });
       }
       let content = m.content;
       for (const f of m.files ?? []) content += `\n\n<fichier nom="${f.name}">\n${f.text}\n</fichier>`;
@@ -141,8 +141,8 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
     const calls = m.toolCalls ?? [];
     if (m.generated?.length || m.media) {
       // Image, vidéo ou audio générés : le modèle de texte sait seulement qu'ils existent.
-      const what = m.media?.kind === "video" ? "Vidéo générée" : m.media ? "Audio généré" : "Image générée";
-      out.push({ role: "assistant", content: `[${what} par ${m.model ?? "un modèle"} à partir de la demande précédente]` });
+      const what = t(m.media?.kind === "video" ? "videoGenerated" : m.media ? "audioGenerated" : "imageGenerated");
+      out.push({ role: "assistant", content: t("histGenerated", { what, model: m.model ?? t("histSomeModel") }) });
     } else if (calls.length) {
       out.push({
         role: "assistant",
@@ -150,9 +150,9 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
         toolCalls: calls.map(({ id, name, arguments: a }) => ({ id, name, arguments: a })),
       });
       for (const c of calls) {
-        let content = c.result ?? "Non exécuté (interrompu).";
+        let content = c.result ?? t("histNotRun");
         if (idx < keepFrom && content.length > OLD_RESULT_CHARS) {
-          content = `${content.slice(0, OLD_RESULT_CHARS)}\n[… résultat ancien tronqué pour économiser le contexte ; relance l'outil si besoin]`;
+          content = `${content.slice(0, OLD_RESULT_CHARS)}\n${t("histTruncated")}`;
         }
         out.push({ role: "tool", toolCallId: c.id, name: c.name, content });
       }
