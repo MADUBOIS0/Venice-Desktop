@@ -37,6 +37,7 @@ test("interface bilingue", async (t) => {
       await d.waitText("#messages", "pamplemousse");
       await idle(d);
       await d.waitFor(() => document.querySelector("#usage-info").title.includes("dont 80 lus en cache (tarif réduit)"), { message: "tokens en cache (FR)" });
+      await d.waitText("#activity", "Terminé en");
       await shot("chat-fr");
     });
 
@@ -55,7 +56,10 @@ test("interface bilingue", async (t) => {
         key: document.querySelector("#key-status").textContent,
         chip: document.querySelector("#plan-chip").textContent,
         chipTitle: document.querySelector("#plan-chip").title,
+        activity: document.querySelector("#activity").textContent,
       }));
+      // Bilan du dernier tour redessiné dans la nouvelle langue.
+      assert.ok(r.activity.includes("Done in") && r.activity.includes("tokens in the conversation"), r.activity);
       assert.equal(r.lang, "en");
       assert.equal(r.tab, "General");
       assert.equal(r.newChat, "New conversation");

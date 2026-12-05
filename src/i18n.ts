@@ -303,7 +303,18 @@ const DICT: Record<string, Entry> = {
   editWord: { fr: "Modifier", en: "Edit" },
   editImage: { fr: "Modifier l'image :", en: "Edit image:" },
   imageEdited: { fr: "Image modifiée", en: "Image edited" },
-  transformDone: { fr: "terminé", en: "done" },
+  transformDone: { fr: "{label} : terminé", en: "{label}: done" },
+  doneAfter: { fr: "{text} en {duration}", en: "{text} in {duration}" },
+  totalWord: { fr: "total", en: "total" },
+  toolError: { fr: "Erreur : {msg}", en: "Error: {msg}" },
+  downloadPercent: { fr: "Téléchargement {pct} %", en: "Downloading {pct}%" },
+  downloadMegabytes: { fr: "Téléchargement {mb} Mo", en: "Downloading {mb} MB" },
+  // Historique envoyé au modèle (dans la langue de l'interface, comme les invites système).
+  histInterrupted: { fr: "(Exécution interrompue.)", en: "(Execution interrupted.)" },
+  histGenerated: { fr: "[{what} par {model} à partir de la demande précédente]", en: "[{what} by {model} from the previous request]" },
+  histSomeModel: { fr: "un modèle", en: "a model" },
+  histNotRun: { fr: "Non exécuté (interrompu).", en: "Not run (interrupted)." },
+  histTruncated: { fr: "[… résultat ancien tronqué pour économiser le contexte ; relance l'outil si besoin]", en: "[… old result truncated to save context; rerun the tool if needed]" },
   conversationExported: { fr: "Conversation exportée", en: "Conversation exported" },
 
   // ---------------------------------------------------------------- contexte / consommation
@@ -578,7 +589,6 @@ const DICT: Record<string, Entry> = {
   whatsNew: { fr: "Nouveautés", en: "What's new" },
   skipVersion: { fr: "Ignorer cette version", en: "Skip this version" },
   waitForTask: { fr: "Attendez la fin de la tâche en cours avant d'installer la mise à jour.", en: "Wait for the current task to finish before installing the update." },
-  downloadingPct: { fr: "Téléchargement", en: "Downloading" },
   versionAvailable: { fr: "Version", en: "Version" },
   versionAvailableMid: { fr: "disponible (installée :", en: "available (installed:" },
   upToDate: { fr: "À jour (version", en: "Up to date (version" },

@@ -5,7 +5,7 @@ import { api } from "./api";
 import { escapeHtml } from "./markdown";
 import { $, el, errMsg, state } from "./state";
 import { toast } from "./ui";
-import { t } from "./i18n";
+import { locale, t } from "./i18n";
 
 // ---------------------------------------------------------------- mises à jour
 
@@ -59,7 +59,11 @@ async function installUpdate() {
   if (btn) btn.disabled = true;
   try {
     await api.installUpdate(({ done, total }) => {
-      if (btn) btn.textContent = total ? `${t("downloadingPct")} ${Math.round((done / total) * 100)} %` : `${t("downloadingPct")} ${(done / 1048576).toFixed(1)} Mo`;
+      if (btn) {
+        btn.textContent = total
+          ? t("downloadPercent", { pct: Math.round((done / total) * 100) })
+          : t("downloadMegabytes", { mb: (done / 1048576).toLocaleString(locale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 }) });
+      }
     });
   } catch (e) {
     toast(errMsg(e), true);

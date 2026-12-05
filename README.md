@@ -171,7 +171,7 @@ Local paths:
 
 ### Binaries
 
-Installers in the [Releases](https://github.com/r0mish/Venice-Desktop/releases): `_arm64.dmg` (Mac Apple Silicon M1…M4; no Intel build), `.exe`/`.msi` (Windows), `.deb`, `.rpm` and `.AppImage` (Linux).
+Installers in the [Releases](https://github.com/MADUBOIS0/Venice-Desktop/releases): `_arm64.dmg` (Mac Apple Silicon M1…M4; no Intel build), `.exe`/`.msi` (Windows), `.deb`, `.rpm` and `.AppImage` (Linux).
 
 A release is built and published automatically for all systems as soon as a never-published version (`version` in `src-tauri/tauri.conf.json`) lands on `main`; manual launch possible: Actions → Release → Run workflow.
 
