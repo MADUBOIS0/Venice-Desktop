@@ -48,6 +48,18 @@ const GIT_GUARD_EXIT: i32 = 46;
 /// `has_git_component` de `tools` : points et espaces finaux, flux `:…`, nom court `GIT~1`), ou
 /// s'il aboutit dans le dossier git réel du projet quand `.git` est un lien symbolique ou un fichier
 /// `gitdir: …`. Le contrôle lexical de `tools` ne voit pas `crochets -> .git/hooks`.
+///
+/// Course (TOCTOU) entre la vérification et l'opération : un processus du serveur peut permuter
+/// un lien juste après `md_guard`. Le shell POSIX n'a ni `openat` ni `O_NOFOLLOW` ; la fenêtre est
+/// réduite ainsi :
+/// - `md_enter CHEMIN [d|w]` : `md_guard`, puis `cd -P` dans le dossier réel (`md_x` lui-même
+///   pour un dossier en mode `d`, sinon son parent ; créé en mode `w`), dont le chemin physique
+///   (`pwd -P`, même inode que `.`) est vérifié à nouveau. Le dossier courant ne bouge plus
+///   ensuite : l'opération porte sur `md_b`, nom relatif sans `/`.
+/// - `md_same NOM FD` : après ouverture de NOM sur FD, NOM n'est pas un lien et désigne le même
+///   fichier que le descripteur (`/dev/fd/FD`, quand il existe). Un lien permuté entre la
+///   vérification et l'ouverture est ainsi détecté avant toute lecture ou écriture du contenu ;
+///   sous Linux, l'écriture passe par `/dev/fd/FD`, qui rouvre le fichier vérifié lui-même.
 const SH_GUARD: &str = r#"md_real() {
   case "$1" in /*) ;; *) return 1;; esac
   if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; [ ! -e "$1" ] || [ "$md_v" -ef "$1" ]; return; fi
@@ -93,6 +105,24 @@ md_nogit() {
     md_v=${md_v%/}
     case "$1" in "$md_v"|"$md_v"/*) md_gitdeny;; esac
   fi
+}
+md_deny() {
+  echo 'Accès refusé : le chemin a changé pendant la vérification (lien symbolique)' >&2; exit 45
+}
+md_enter() {
+  md_guard "$1"
+  if [ "$md_x" = "$md_R" ] || [ "$md_x" = / ] || { [ "$2" = d ] && [ -d "$md_x" ]; }; then md_d=$md_x md_b=.; else md_d=${md_x%/*} md_b=${md_x##*/}; fi
+  [ -n "$md_d" ] || md_d=/
+  if [ "$2" = w ]; then mkdir -p -- "$md_d" || exit 1; elif [ ! -d "$md_d" ]; then echo 'dossier introuvable' >&2; exit 44; fi
+  cd -P -- "$md_d" || exit 1
+  md_h=$(pwd -P && echo .) && [ "$md_h" != . ] || md_deny
+  md_h=${md_h%?.}
+  [ "$md_h" -ef . ] || md_deny
+  case "$md_h" in "$md_R"|"$md_R"/*) ;; *) md_deny;; esac
+  md_h=${md_h%/}
+}
+md_same() {
+  [ ! -L "$1" ] && { [ ! -e "/dev/fd/$2" ] || [ "/dev/fd/$2" -ef "$1" ]; }
 }
 "#;
 
@@ -160,15 +190,27 @@ pub fn remote_path(root: &str, rel: &str) -> R<String> {
     }
 }
 
-/// Opérande relatif à la racine pour find, grep ou rg : toujours `.` ou `./…`. Un nom donné par
-/// le modèle ne doit jamais commencer par `-`, `(` ou `!`, que ces commandes prendraient pour une
-/// option ou une expression (`find -delete` supprimerait tout le projet).
-fn rel_of(root: &str, abs: &str) -> String {
-    let r = root.trim_end_matches('/');
-    match abs.strip_prefix(r).map(|s| s.trim_start_matches('/')).filter(|s| !s.is_empty()) {
-        Some(rel) => format!("./{rel}"),
-        None => ".".into(),
-    }
+/// Après `md_enter … d` : affiche le dossier réel relatif à la racine (terminé par NUL, lu par
+/// `rebase_lines`) et met dans `md_s` l'opérande de find, grep ou rg, toujours `.` ou `./…`. Un nom
+/// donné par le modèle ne doit jamais commencer par `-`, `(` ou `!`, que ces commandes prendraient
+/// pour une option ou une expression (`find -delete` supprimerait tout le projet).
+const START: &str = "printf '%s\\000' \"${md_h#\"$md_R\"}\"\nif [ \"$md_b\" = . ]; then md_s=.; else md_s=./$md_b; fi\n";
+
+/// Sortie d'un script lancé avec `START` : les chemins `./…`, relatifs au dossier réel, sont
+/// réécrits relativement à la racine du projet.
+fn rebase_lines(stdout: &[u8]) -> Vec<String> {
+    let (prefix, rest) = match stdout.iter().position(|&b| b == 0) {
+        Some(i) => (String::from_utf8_lossy(&stdout[..i]).trim_start_matches('/').to_string(), &stdout[i + 1..]),
+        None => (String::new(), stdout),
+    };
+    String::from_utf8_lossy(rest)
+        .lines()
+        .map(|l| match l.strip_prefix("./") {
+            Some(r) if prefix.is_empty() => r.to_string(),
+            Some(r) => format!("{prefix}/{r}"),
+            None => l.to_string(),
+        })
+        .collect()
 }
 
 /// Erreur claire pour un script distant arrêté par `md_guard` ou `md_nogit`.
@@ -270,11 +312,18 @@ impl Target {
     /// écriture (aperçu, édition), refusée d'emblée si la cible réelle est dans `.git`.
     async fn cat(&self, rel: &str, for_write: bool) -> R<Option<Vec<u8>>> {
         let p = quote(&self.rpath(rel)?);
-        let nogit = if for_write { "md_nogit \"$md_x\"\n" } else { "" };
-        // Cible réelle vérifiée d'abord (liens symboliques), dans le même aller-retour SSH.
+        let nogit = if for_write { "md_nogit \"$md_h/$md_b\"\n" } else { "" };
+        // Cible réelle vérifiée d'abord (liens symboliques), dans le même aller-retour SSH ; lecture
+        // dans le dossier réel, par des descripteurs vérifiés (voir `SH_GUARD`).
         let script = format!(
-            "{prelude}md_guard {p}\n{nogit}if [ ! -e {p} ]; then exit 44; fi\nif [ -d {p} ]; then echo 'est un dossier, utilisez list_files' >&2; exit 2; fi\n\
-             s=$(wc -c < {p}) || exit 1\nif [ \"$s\" -gt {max} ]; then echo \"trop volumineux ($s octets)\" >&2; exit 3; fi\ncat -- {p}",
+            "{prelude}md_enter {p}\n{nogit}\
+             if [ ! -e \"$md_b\" ] && [ ! -L \"$md_b\" ]; then exit 44; fi\n\
+             if [ -d \"$md_b\" ]; then echo 'est un dossier, utilisez list_files' >&2; exit 2; fi\n\
+             if [ -L \"$md_b\" ]; then md_deny; fi\n\
+             if [ ! -f \"$md_b\" ]; then echo \"n'est pas un fichier ordinaire\" >&2; exit 2; fi\n\
+             {{ md_same \"$md_b\" 3 && md_same \"$md_b\" 4 || md_deny\n\
+             s=$(wc -c <&3) || exit 1\nif [ \"$s\" -gt {max} ]; then echo \"trop volumineux ($s octets)\" >&2; exit 3; fi\ncat <&4\n\
+             }} 3<\"$md_b\" 4<\"$md_b\"",
             prelude = self.guard_prelude()?,
             max = workspace::MAX_READ_BYTES
         );
@@ -290,7 +339,19 @@ impl Target {
 
     async fn write_remote(&self, rel: &str, content: &str) -> R<()> {
         let p = quote(&self.rpath(rel)?);
-        let script = format!("{prelude}md_guard {p}\nmd_nogit \"$md_x\"\nmkdir -p -- \"$(dirname -- {p})\" && cat > {p}", prelude = self.guard_prelude()?);
+        // Dans le dossier réel (voir `SH_GUARD`) : un nouveau fichier est créé avec `set -C`
+        // (O_EXCL, jamais à travers un lien), puis le fichier ouvert est vérifié avant l'écriture.
+        // Sous Linux, `/dev/fd/3` rouvre ce fichier-là, quel que soit le nom à cet instant.
+        let script = format!(
+            "{prelude}md_guard {p}\nmd_nogit \"$md_x\"\nmd_enter {p} w\nmd_nogit \"$md_h/$md_b\"\n\
+             if [ ! -e \"$md_b\" ] && [ ! -L \"$md_b\" ]; then (set -C; : > \"$md_b\") || exit 1; fi\n\
+             if [ -L \"$md_b\" ]; then md_deny; fi\n\
+             if [ ! -f \"$md_b\" ]; then echo \"n'est pas un fichier ordinaire\" >&2; exit 2; fi\n\
+             {{ md_same \"$md_b\" 3 || md_deny\n\
+             if [ -L /dev/fd/3 ]; then cat > /dev/fd/3; else md_same \"$md_b\" 3 || md_deny; cat > \"$md_b\"; fi\n\
+             }} 3<\"$md_b\"",
+            prelude = self.guard_prelude()?
+        );
         let o = self.sh(&script, Some(content.as_bytes().to_vec())).await?;
         if o.code == Some(0) {
             Ok(())
@@ -318,17 +379,18 @@ impl Target {
                 .collect(),
             Target::Remote { .. } => {
                 // Un seul aller-retour SSH pour tous les fichiers ; ceux dont la cible réelle sort
-                // du dossier de projet (lien symbolique) sont ignorés.
+                // du dossier de projet (lien symbolique) sont ignorés. Chaque lecture a lieu dans
+                // un sous-shell placé dans le dossier réel, par un descripteur vérifié (`SH_GUARD`).
                 let names = INSTRUCTION_FILES.iter().map(|n| quote(n)).collect::<Vec<_>>().join(" ");
                 let script = format!(
-                    "{prelude}cd -- {root} || exit 1\nmd_real \"$MD_ROOT\" || exit 0\nmd_R=${{md_v%/}}\n\
+                    "{prelude}md_real \"$MD_ROOT\" || exit 0\nmd_R=${{md_v%/}}\n\
                      for f in {names}; do\n\
-                     md_real \"$md_R/$f\" || continue\nmd_x=$md_v\n\
-                     case \"$md_x\" in \"$md_R\"/*) ;; *) continue;; esac\n\
-                     if [ -f \"$md_x\" ]; then printf '\\001__MDFILE__%s\\n' \"$f\"; head -c {max} -- \"$md_x\"; fi\n\
-                     done",
+                     ( md_enter \"$md_R/$f\"\n\
+                     [ -f \"$md_b\" ] && [ ! -L \"$md_b\" ] || exit 0\n\
+                     {{ md_same \"$md_b\" 3 || exit 0; printf '\\001__MDFILE__%s\\n' \"$f\"; head -c {max} <&3; }} 3<\"$md_b\"\n\
+                     ) 2>/dev/null\n\
+                     done\ntrue",
                     prelude = self.guard_prelude()?,
-                    root = self.root_q(),
                     max = MAX_INSTRUCTION_BYTES + 1
                 );
                 let o = self.sh(&script, None).await?;
@@ -356,16 +418,14 @@ impl Target {
         if let Target::Local(r) = self {
             return workspace::list_files(r, rel, depth);
         }
-        let root = self.rroot()?;
         let abs = self.rpath(if rel.trim().is_empty() { "." } else { rel })?;
         let prune = SKIP_DIRS.iter().map(|d| format!("-name {}", quote(d))).collect::<Vec<_>>().join(" -o ");
+        // Parcours depuis le dossier réel (`md_enter`) : find ne suit aucun lien en descendant.
         let script = format!(
-            "{prelude}md_guard {abs_q}\ncd -- {root_q} || exit 1\n\
-             find {start} -mindepth 1 -maxdepth {depth} \\( {prune} \\) -prune -o -type d -exec printf '%s/\\n' {{}} + -o -print 2>/dev/null | head -n {max}",
+            "{prelude}md_enter {abs_q} d\n{START}\
+             find \"$md_s\" -mindepth 1 -maxdepth {depth} \\( {prune} \\) -prune -o -type d -exec printf '%s/\\n' {{}} + -o -print 2>/dev/null | head -n {max}",
             prelude = self.guard_prelude()?,
             abs_q = quote(&abs),
-            root_q = self.root_q(),
-            start = quote(&rel_of(&root, &abs)),
             depth = depth.clamp(1, 6),
             max = workspace::MAX_LIST_ENTRIES + 1
         );
@@ -373,8 +433,7 @@ impl Target {
         if let Some(e) = guard_refusal(rel, &o) {
             return Err(e);
         }
-        let text = o.stdout_text();
-        let mut entries: Vec<String> = text.lines().map(|l| l.trim_start_matches("./").to_string()).filter(|l| !l.is_empty()).collect();
+        let mut entries: Vec<String> = rebase_lines(&o.stdout).into_iter().filter(|l| !l.is_empty()).collect();
         entries.sort();
         let more = entries.len() > workspace::MAX_LIST_ENTRIES;
         entries.truncate(workspace::MAX_LIST_ENTRIES);
@@ -405,32 +464,28 @@ impl Target {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let root = self.rroot()?;
         let abs = self.rpath(if rel.trim().is_empty() { "." } else { rel })?;
-        let path = quote(&rel_of(&root, &abs));
         let pat = quote(pattern);
         let max = workspace::MAX_SEARCH_MATCHES;
         let rg_glob = glob.filter(|g| !g.trim().is_empty()).map(|g| format!("-g {}", quote(g))).unwrap_or_default();
         let grep_glob = glob.filter(|g| !g.trim().is_empty()).map(|g| format!("--include={}", quote(g.rsplit('/').next().unwrap_or(g)))).unwrap_or_default();
         let excludes = SKIP_DIRS.iter().map(|d| format!("--exclude-dir={}", quote(d))).collect::<Vec<_>>().join(" ");
         // ripgrep si disponible (respecte .gitignore), sinon grep -E.
+        // Depuis le dossier réel (`md_enter`) ; ni rg ni grep -r ne suivent les liens en descendant.
         let script = format!(
-            "{prelude}md_guard {abs_q}\ncd -- {root_q} || exit 1\n\
-             if command -v rg >/dev/null 2>&1; then rg -n --no-heading --color never {rg_glob} -e {pat} -- {path} | head -n {max}; \
-             else grep -rnIE {excludes} {grep_glob} -e {pat} -- {path} | head -n {max}; fi",
+            "{prelude}md_enter {abs_q} d\n{START}\
+             if command -v rg >/dev/null 2>&1; then rg -n --no-heading --color never {rg_glob} -e {pat} -- \"$md_s\" | head -n {max}; \
+             else grep -rnIE {excludes} {grep_glob} -e {pat} -- \"$md_s\" | head -n {max}; fi",
             prelude = self.guard_prelude()?,
             abs_q = quote(&abs),
-            root_q = self.root_q()
         );
         let o = self.sh(&script, None).await?;
         if let Some(e) = guard_refusal(rel, &o) {
             return Err(e);
         }
-        let lines: Vec<String> = o
-            .stdout_text()
-            .lines()
+        let lines: Vec<String> = rebase_lines(&o.stdout)
+            .into_iter()
             .map(|l| {
-                let l = l.trim_start_matches("./");
                 l.chars().take(400).collect()
             })
             .collect();
@@ -623,12 +678,10 @@ mod tests {
     #[test]
     fn remote_operands_never_look_like_options() {
         // `list_files {"path":"-delete"}` ne doit jamais devenir `find -delete`.
-        assert_eq!(rel_of("/srv/app", "/srv/app"), ".");
-        assert_eq!(rel_of("/srv/app", "/srv/app/-delete"), "./-delete");
-        assert_eq!(rel_of("/srv/app", "/srv/app/!"), "./!");
-        assert_eq!(rel_of("/srv/app", "/srv/app/src/lib"), "./src/lib");
-        assert_eq!(rel_of("/", "/etc"), "./etc");
-        assert_eq!(rel_of("/", "/"), ".");
+        assert!(START.contains("md_s=.;") && START.contains("md_s=./$md_b;"));
+        assert_eq!(rebase_lines(b"\0./a\n./-delete/\n"), ["a", "-delete/"]);
+        assert_eq!(rebase_lines(b"/src/lib\0./a.rs:1:x\n1:y\n"), ["src/lib/a.rs:1:x", "1:y"]);
+        assert_eq!(rebase_lines(b"./a\n"), ["a"]);
         assert!(SH_GUARD.contains(&format!("exit {GUARD_EXIT};")));
         assert!(SH_GUARD.contains(&format!("exit {GIT_GUARD_EXIT}\n")));
         // La lecture d'un fichier distant passe par stdout : elle ne doit jamais être tronquée.
@@ -670,6 +723,43 @@ mod tests {
             assert_eq!(guard("haut/nouveau"), Some(GUARD_EXIT));
             assert_eq!(guard("nl"), Some(GUARD_EXIT), "{prefix}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `md_enter` et `md_same` (testés avec le `sh` local) : dossier réel, fichier permuté après
+    /// ouverture (lien, autre inode), dossier permuté après la vérification.
+    #[cfg(unix)]
+    #[test]
+    fn shell_guard_detects_swaps() {
+        let dir = std::env::temp_dir().join(format!("md-swap-{}", uuid::Uuid::new_v4().simple()));
+        let root = dir.join("projet");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "dedans").unwrap();
+        std::fs::write(dir.join("secret"), "dehors").unwrap();
+        std::os::unix::fs::symlink("src", root.join("lien")).unwrap();
+        let root_s = root.display().to_string();
+        let run = |body: &str| {
+            let script = format!("MD_ROOT={}\n{SH_GUARD}{body}", quote(&root_s));
+            let o = std::process::Command::new("sh").arg("-c").arg(script).output().unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let a = quote(&format!("{root_s}/lien/a.txt"));
+        // Dossier réel : `src`, pas le lien ; nom relatif `a.txt`.
+        assert_eq!(run(&format!("md_enter {a}\nprintf '%s|%s' \"${{md_h#\"$md_R\"}}\" \"$md_b\"")), (Some(0), "/src|a.txt".into()));
+        assert_eq!(run(&format!("md_enter {} d\nprintf '%s' \"$md_b\"", quote(&format!("{root_s}/lien")))), (Some(0), ".".into()));
+        assert_eq!(run(&format!("md_enter {a}\n{{ md_same a.txt 3 && cat <&3; }} 3<a.txt")), (Some(0), "dedans".into()));
+        // Permuté après l'ouverture : lien vers l'extérieur, puis autre fichier au même nom.
+        let swapped = format!("md_enter {a}\n{{ mv a.txt a.old; ln -s ../../secret a.txt; md_same a.txt 3 || md_deny; cat <&3; }} 3<a.txt");
+        assert_eq!(run(&swapped).0, Some(GUARD_EXIT));
+        let replaced = format!("md_enter {a}\n{{ rm a.txt; mv a.old a.txt; md_same a.txt 3 || md_deny; cat <&3; }} 3<../../secret");
+        assert_eq!(run(&replaced).0, Some(GUARD_EXIT));
+        // Le dossier vérifié devient un lien vers l'extérieur juste avant `cd -P` : refusé.
+        let dir_swap = format!(
+            "cd() {{ mv {src} {src}.reel && ln -s {out} {src}; command cd \"$@\"; }}\nmd_enter {a}\necho atteint",
+            src = quote(&format!("{root_s}/src")),
+            out = quote(&dir.display().to_string())
+        );
+        assert_eq!(run(&dir_swap), (Some(GUARD_EXIT), String::new()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1118,6 +1208,66 @@ mod remote_adversarial {
             t.write_file("src/b.txt", "ok\n").await.unwrap();
             t.write_file(".gitignore", "target/\n").await.unwrap();
             cleanup(&h, &base).await;
+        }
+    }
+
+    /// N1 : course entre `md_guard` et l'opération. Un processus distant permute sans arrêt
+    /// (a) le dernier composant, lien `lnk` vers `src/a.txt` puis vers le secret extérieur, et
+    /// (b) un composant intermédiaire, vrai dossier `d` remplacé par un lien vers l'extérieur.
+    /// Compte les lectures qui renvoient le secret et les écritures qui le modifient.
+    /// QA_TOCTOU_ROUNDS (150 par défaut) : nombre d'essais par scénario et par opération.
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn toctou_swaps_never_leak() {
+        let rounds: usize = std::env::var("QA_TOCTOU_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            let b = quote(&base);
+            sh(&h, &format!("set -e\ncd {b}/proj\nmkdir d\nprintf 'inside-d\\n' > d/secret.txt\nln -s src/a.txt lnk")).await;
+            // Permutations en tâche de fond, tant que `.swap` existe.
+            let swapper = format!(
+                "cd {b}/proj && touch .swap && nohup sh -c 'while [ -e .swap ]; do \
+                 ln -sfn ../outside/secret.txt lnk; ln -sfn src/a.txt lnk; \
+                 mv d d.real && ln -s ../outside d; rm d; mv d.real d; done' >/dev/null 2>&1 </dev/null &"
+            );
+            sh(&h, &swapper).await;
+            let (hr, br) = (&h, &b);
+            let secret_changed = || async move {
+                let o = sh(hr, &format!("cat {br}/outside/secret.txt; ls {br}/outside")).await;
+                let changed = o.stdout_text() != "SECRET-OUTSIDE\nsecret.txt\n";
+                if changed {
+                    sh(hr, &format!("rm -rf {br}/outside/*; printf 'SECRET-OUTSIDE\\n' > {br}/outside/secret.txt")).await;
+                }
+                changed
+            };
+            let mut report = Vec::new();
+            for p in ["lnk", "d/secret.txt"] {
+                let (mut read_leaks, mut write_leaks, mut reads_ok, mut writes_ok) = (0, 0, 0, 0);
+                for _ in 0..rounds {
+                    match t.read_file(p, None, None).await {
+                        Ok(s) if s.contains("SECRET-OUTSIDE") => read_leaks += 1,
+                        Ok(_) => reads_ok += 1,
+                        Err(_) => {}
+                    }
+                }
+                for i in 0..rounds {
+                    if t.write_file(p, &format!("écrit-{i}\n")).await.is_ok() {
+                        writes_ok += 1;
+                    }
+                    if secret_changed().await {
+                        write_leaks += 1;
+                    }
+                }
+                report.push((p, read_leaks, reads_ok, write_leaks, writes_ok));
+            }
+            sh(&h, &format!("rm -f {b}/proj/.swap; sleep 1")).await;
+            for (p, rl, ro, wl, wo) in &report {
+                eprintln!("TOCTOU {} {p} : {rl}/{rounds} lectures du secret ({ro} lectures légitimes), {wl}/{rounds} écritures du secret ({wo} écritures réussies)", h.label);
+            }
+            cleanup(&h, &base).await;
+            for (p, rl, _, wl, _) in report {
+                assert_eq!((rl, wl), (0, 0), "{} : {p} : fuite par course (TOCTOU)", h.label);
+            }
         }
     }
 }
