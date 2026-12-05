@@ -612,8 +612,11 @@ export async function runAgent() {
   if (shown(conv)) renderConversation();
   await saveConv(conv);
   await acquireSlot(run);
+  // La durée affichée et le bilan ne comptent pas l'attente dans la file.
+  const started = Date.now();
+  if (run.activity) Object.assign(run.activity, { phase: t("preparing"), detail: undefined, since: started, runStart: started });
   try {
-    await agentLoop(conv, run, maxSteps, runStart);
+    await agentLoop(conv, run, maxSteps, started);
   } finally {
     // Échec avant la boucle (préparation) : l'exécution ne doit pas rester « occupée ».
     if (run.busy) {
@@ -798,12 +801,13 @@ export async function runMediaJob(
   if (shown(conv)) renderConversation();
   await saveConv(conv);
   await acquireSlot(run);
-  if (run.activity) Object.assign(run.activity, { phase, detail, since: Date.now() });
+  const started = Date.now();
+  if (run.activity) Object.assign(run.activity, { phase, detail, since: started, runStart: started });
   let outcome: Omit<RunOutcome, "convId">;
   try {
     if (run.busy?.stopped) throw new Error(t("stoppedOnRequest"));
     const text = await job(requestId, msg, run);
-    const elapsedMs = Date.now() - runStart;
+    const elapsedMs = Date.now() - started;
     outcome = { kind: "done", text: () => t("doneAfter", { text: text(), duration: fmtDuration(elapsedMs) }), canContinue: false };
   } catch (e) {
     if (run.busy?.stopped) {
