@@ -1,8 +1,8 @@
 # Exécution parallèle de plusieurs agents — document de conception (brouillon v2)
 
-> Statut : **itération 1 livrée** (conversations parallèles, voir §6) — décisions actées
-> (voir §5). Les tâches multiples *dans une même conversation* et l'orchestrateur restent à
-> faire.
+> Statut : **itérations 1 et 2 livrées** (conversations parallèles §6, tâches dans une même
+> conversation §7) — décisions actées (voir §5). L'orchestrateur (option B) et le bulletin
+> partagé restent à faire.
 
 ## Décisions actées (récap)
 
@@ -361,3 +361,35 @@ Desktop). Les tâches multiples dans une même conversation (§2.1) viennent ens
 - **Sûreté** : supprimer une conversation en cours l'arrête et elle n'est jamais réenregistrée ;
   renommer agit sur l'objet vivant ; les mises à jour attendent qu'aucune tâche ne tourne.
 - **Clé de cache** par exécution (`${conv.id}:${run.id}`) — déjà en place.
+
+## 7. Itération 2 — plusieurs tâches dans une même conversation (livrée)
+
+Modèle **additif** (§1.5, décision §5.1) : `messages[]` inchangé, `Message.taskId` et
+`Conversation.tasks` optionnels ; un fichier sans tâches se lit et se comporte comme avant.
+
+- **Création** : envoyer un message pendant qu'une exécution tourne dans la conversation démarre
+  une **tâche** (`startTask`) — la question porte le `taskId`. Composeur vide pendant une
+  exécution : le bouton (et Échap) arrête la tâche suivie.
+- **Exécutions par run** : `state.runs` est indexé par identifiant de run (exécutions actives
+  seulement) ; `runsOf(convId)`, `runOfTask(convId, taskId)` ; `state.selectedRun` = tâche suivie
+  par conversation (barre d'activité, Échap), `runFor` retombe sur la plus récente ;
+  `state.lastRuns` = dernier bilan par conversation.
+- **Contexte isolé** : chaque run garde ses messages (`own`, question de départ comprise) et un
+  contexte figé au démarrage (`context` = le fil, moins le travail en cours des autres runs).
+  `apiView()` envoie contexte + messages propres, compaction recalée. Une tâche ne voit donc ni
+  la question ni la réponse inachevée d'une tâche parallèle.
+- **Blocs contigus** : `place()` insère chaque nouveau message juste après le dernier message
+  du même run. Les blocs restent contigus dans `messages[]`, donc l'historique reste valide pour
+  l'API (appels d'outils suivis de leurs résultats) même avec plusieurs écrivains, et les tours
+  suivants (fil complet) voient des blocs entiers.
+- **Fil** : les messages d'une tâche sont regroupés dans `<section class="task-block">` avec un
+  en-tête (titre, statut en cours / approbation requise / en file / terminée / arrêtée /
+  erreur, bouton d'arrêt). Avec plusieurs runs, cliquer dans un bloc le fait suivre.
+- **Statut persistant** : `Task.status` passe à done / stopped / error en fin d'exécution ; une
+  tâche restée « running » (application fermée) s'affiche « arrêtée ».
+- **Compaction** : automatique suspendue tant que plusieurs runs tournent dans la conversation ;
+  quand elle a lieu, le résumé couvre tout le fil (blocs terminés compris).
+- **Régénérer / modifier** : seulement conversation au repos (comme avant) ; les blocs suivants
+  passent dans la branche (récupérables). Régénérer dans un bloc de tâche relance cette tâche.
+- **Limites connues** : `conv.model`, le mode d'approbation et les extraits de projet
+  (`projectCtx`) restent par conversation, partagés par ses tâches.
