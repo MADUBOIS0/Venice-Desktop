@@ -6,7 +6,7 @@ import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
 import { scheduleGitRefresh } from "./git-ui";
 import { findProject } from "./projects-ui";
-import { el, ensureRun, errMsg, maxContext, modelInfo, opts, state, sysPrompt, toolCtx, uid, type Activity, type RunOutcome, type RunState } from "./state";
+import { activeRuns, el, ensureRun, errMsg, maxContext, modelInfo, opts, runFor, shown, state, sysPrompt, toolCtx, uid, type Activity, type RunOutcome, type RunState } from "./state";
 import { autoGrow, autoModel, modelsOf, modelTitle, toast } from "./ui";
 import { refreshConvs, renderSidebar } from "./sidebar";
 import { loadInstructions, renderChrome, toggleWsMenu, updateComposerState } from "./chrome";
@@ -22,15 +22,24 @@ const AUTO_CONTINUE_TEXT = () => t("autoContinueText");
 
 // ---------------------------------------------------------------- envoi et boucle d'agent
 
-export async function saveCurrent() {
-  if (!state.current) return;
-  state.current.updatedAt = Date.now();
+/** Conversations supprimées : une exécution qui s'arrête ne doit pas les recréer. */
+const deleted = new Set<string>();
+export const markDeleted = (id: string) => deleted.add(id);
+
+/** Enregistre une conversation (affichée ou non : une exécution peut tourner en arrière-plan). */
+export async function saveConv(conv: Conversation) {
+  if (deleted.has(conv.id)) return;
+  conv.updatedAt = Date.now();
   try {
-    await api.saveConversation(state.current);
+    await api.saveConversation(conv);
     await refreshConvs();
   } catch (e) {
     toast(`${t("savingFailed")} ${errMsg(e)}`, true);
   }
+}
+
+export async function saveCurrent() {
+  if (state.current) await saveConv(state.current);
 }
 
 export async function send() {
@@ -130,7 +139,78 @@ export const runTurn = () => {
 
 // ---------------------------------------------------------------- activité, contexte, consommation
 
+// ---------------------------------------------------------------- exécutions parallèles
+
+/** Signale un changement d'état des exécutions (panneau des tâches, compteurs). */
+export const runsChanged = () => window.dispatchEvent(new Event("venice:runs"));
+
+/** Rafraîchit la barre d'activité chaque seconde tant qu'au moins une exécution est active. */
 let activityTimer = 0;
+function syncTicker() {
+  const any = activeRuns().length > 0;
+  if (any && !activityTimer) {
+    activityTimer = window.setInterval(() => {
+      renderActivity();
+      runsChanged();
+    }, 1000);
+  } else if (!any && activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = 0;
+  }
+}
+
+/** File d'attente : au-delà de `maxParallelRuns` exécutions simultanées, les suivantes patientent. */
+const waiting: { run: RunState; go: () => void }[] = [];
+let running = 0;
+const maxParallel = () => Math.max(1, state.settings.maxParallelRuns || 4);
+
+async function acquireSlot(run: RunState) {
+  if (running < maxParallel() && !waiting.length) {
+    running++;
+    return;
+  }
+  run.queued = true;
+  setActivity(run, t("queuedWaiting"), t("queuedDetail", { n: running, max: maxParallel() }));
+  runsChanged();
+  await new Promise<void>((go) => waiting.push({ run, go }));
+  run.queued = false;
+  runsChanged();
+}
+
+function releaseSlot() {
+  running = Math.max(0, running - 1);
+  pumpQueue();
+}
+
+/** Démarre les exécutions en attente tant qu'il reste des places (aussi après un changement de réglage). */
+export function pumpQueue() {
+  while (running < maxParallel() && waiting.length) {
+    running++;
+    waiting.shift()!.go();
+  }
+}
+
+/** Début d'une exécution : la conversation reste en mémoire (« vivante ») jusqu'à la fin. */
+function beginRun(conv: Conversation) {
+  state.live.set(conv.id, conv);
+  syncTicker();
+  runsChanged();
+}
+
+/** Fin d'une exécution : prévient si elle a tourné en arrière-plan. */
+function endRun(conv: Conversation, run: RunState) {
+  if (!shown(conv) && run.lastRun) {
+    const text = run.lastRun.text();
+    toast(t("bgRunDone", { title: conv.title, text }), run.lastRun.kind === "error");
+  }
+  syncTicker();
+  runsChanged();
+}
+
+/** La conversation n'est plus suivie en mémoire une fois l'exécution enregistrée. */
+function forgetLive(conv: Conversation) {
+  if (state.live.get(conv.id) === conv && !runFor(conv.id)?.busy) state.live.delete(conv.id);
+}
 
 function setActivity(run: RunState, phase: string, detail?: string, extra: Partial<Activity> = {}) {
   const a = run.activity;
@@ -140,7 +220,8 @@ function setActivity(run: RunState, phase: string, detail?: string, extra: Parti
   } else {
     Object.assign(a, extra);
   }
-  renderActivity();
+  if (state.current?.id === run.convId) renderActivity();
+  runsChanged();
 }
 
 export function renderActivity() {
@@ -267,7 +348,7 @@ async function compact(conv: Conversation, run: RunState) {
   );
   if (failed || !summary.trim()) throw new Error(failed || t("compactedEmpty"));
   conv.compaction = { summary: summary.trim(), upto: conv.messages.length, at: Date.now() };
-  await saveCurrent();
+  await saveConv(conv);
 }
 
 const shouldCompact = (conv: Conversation) => {
@@ -456,9 +537,9 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       }
       tc.status = "pending";
       rerenderMessage(msg, true);
-      scrollBottom();
+      if (shown(conv)) scrollBottom();
       setActivity(run, t("awaitingYourApproval"), toolLabel(tc));
-      notifyAttention();
+      notifyAttention(conv);
       const decision = await waitApproval(run, tc);
       if (decision === "deny") {
         tc.status = "denied";
@@ -473,7 +554,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
           await api.saveSettings(state.settings).catch((e) => toast(errMsg(e), true));
         } else if (risk === "write" && !tc.outside) {
           conv.permissionMode = "acceptEdits";
-          renderChrome();
+          if (shown(conv)) renderChrome();
         }
       }
       approval = await api.approveTool(ctx, tc.name, tc.arguments).catch(() => null);
@@ -495,14 +576,15 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
     }
     rerenderMessage(msg, true);
   }
-  await saveCurrent();
+  await saveConv(conv);
   renderUsage();
   if (conv.kind === "code") scheduleGitRefresh();
   return run.busy?.stopped ? "stopped" : "ok";
 }
 
-/** Attire l'attention si la fenêtre n'a pas le focus (approbation requise). */
-function notifyAttention() {
+/** Attire l'attention : fenêtre sans le focus, ou approbation demandée par une tâche en arrière-plan. */
+function notifyAttention(conv: Conversation) {
+  if (!shown(conv)) toast(t("bgApprovalNeeded", { title: conv.title }));
   if (document.hasFocus()) return;
   document.title = t("approvalRequiredTitle");
   window.addEventListener("focus", () => (document.title = "Venice Desktop"), { once: true });
@@ -518,11 +600,31 @@ export async function runAgent() {
   run.busy = { requestId: "", msgId: "", stopped: false };
   run.lastRun = null;
   run.activity = { phase: t("preparing"), since: runStart, runStart, step: 1, maxSteps };
-  clearInterval(activityTimer);
-  activityTimer = window.setInterval(renderActivity, 1000);
+  beginRun(conv);
   updateComposerState();
   renderSidebar();
+  // Rendu immédiat (message de l'utilisateur), même si l'exécution attend une place libre.
+  if (shown(conv)) renderConversation();
+  await saveConv(conv);
+  await acquireSlot(run);
+  try {
+    await agentLoop(conv, run, maxSteps, runStart);
+  } finally {
+    // Échec avant la boucle (préparation) : l'exécution ne doit pas rester « occupée ».
+    if (run.busy) {
+      run.busy = null;
+      run.activity = null;
+      updateComposerState();
+      renderActivity();
+      renderSidebar();
+    }
+    releaseSlot();
+    endRun(conv, run);
+    forgetLive(conv);
+  }
+}
 
+async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, runStart: number) {
   if (conv.projectId && findProject(conv.projectId)?.files.length) {
     // Gros projets : seuls les extraits pertinents pour la dernière question sont joints.
     const question = [...conv.messages].reverse().find((m) => m.role === "user" && !m.auto)?.content ?? "";
@@ -548,13 +650,17 @@ export async function runAgent() {
     toast(`${t("toolsUnavailable")} ${errMsg(e)}`, true);
   }
 
-  renderConversation();
-  await saveCurrent();
+  if (shown(conv)) renderConversation();
   let outcome: Omit<RunOutcome, "convId"> = { kind: "done", text: () => "", canContinue: false };
   let steps = 0;
   let nudges = 0;
   try {
     for (let step = 1; ; step++) {
+      // Arrêtée pendant la préparation ou la file d'attente.
+      if (run.busy?.stopped) {
+        outcome = { kind: "stopped", text: () => t("stoppedOnRequest"), canContinue: true };
+        break;
+      }
       if (step > maxSteps) {
         outcome = { kind: "limit", text: () => `${t("stepLimit")} ${maxSteps} ${t("stepLimitSuffix")}`, canContinue: true };
         break;
@@ -564,7 +670,7 @@ export async function runAgent() {
       if (shouldCompact(conv)) {
         try {
           await compact(conv, run);
-          renderConversation();
+          if (shown(conv)) renderConversation();
         } catch (e) {
           toast(`${t("autoCompactFailed")} ${errMsg(e)}`, true);
         }
@@ -581,7 +687,7 @@ export async function runAgent() {
         msg.error = t("emptyReply");
       }
       rerenderMessage(msg, true);
-      await saveCurrent();
+      await saveConv(conv);
       renderUsage();
       if (!ok) {
         const error = msg.error;
@@ -597,7 +703,7 @@ export async function runAgent() {
         if (conv.kind === "code" && state.settings.autoContinue && nudges < MAX_AUTO_CONTINUE && looksUnfinished(msg.content)) {
           nudges++;
           conv.messages.push({ id: uid(), role: "user", content: AUTO_CONTINUE_TEXT(), createdAt: Date.now(), auto: true });
-          renderConversation();
+          if (shown(conv)) renderConversation();
           continue;
         }
         break;
@@ -627,7 +733,6 @@ export async function runAgent() {
     run.lastRun = { ...outcome, convId: conv.id };
     run.busy = null;
     run.activity = null;
-    clearInterval(activityTimer);
     for (const resolve of run.approvals.values()) resolve("deny");
     run.approvals.clear();
     const last = conv.messages[conv.messages.length - 1];
@@ -636,7 +741,7 @@ export async function runAgent() {
     renderActivity();
     renderSidebar();
     renderUsage();
-    await saveCurrent();
+    await saveConv(conv);
     checkBudget();
   }
 }
@@ -682,14 +787,16 @@ export async function runMediaJob(
   run.busy = { requestId, msgId: msg.id, stopped: false };
   run.lastRun = null;
   run.activity = { phase, detail, since: runStart, runStart, step: 1, maxSteps: 1 };
-  clearInterval(activityTimer);
-  activityTimer = window.setInterval(renderActivity, 1000);
+  beginRun(conv);
   updateComposerState();
   renderSidebar();
-  renderConversation();
-  await saveCurrent();
+  if (shown(conv)) renderConversation();
+  await saveConv(conv);
+  await acquireSlot(run);
+  if (run.activity) Object.assign(run.activity, { phase, detail, since: Date.now() });
   let outcome: Omit<RunOutcome, "convId">;
   try {
+    if (run.busy?.stopped) throw new Error(t("stoppedOnRequest"));
     const text = await job(requestId, msg, run);
     const elapsedMs = Date.now() - runStart;
     outcome = { kind: "done", text: () => t("doneAfter", { text: text(), duration: fmtDuration(elapsedMs) }), canContinue: false };
@@ -706,12 +813,14 @@ export async function runMediaJob(
   run.lastRun = { ...outcome, convId: conv.id };
   run.busy = null;
   run.activity = null;
-  clearInterval(activityTimer);
+  releaseSlot();
   rerenderMessage(msg, true);
   updateComposerState();
   renderActivity();
   renderSidebar();
-  await saveCurrent();
+  await saveConv(conv);
+  endRun(conv, run);
+  forgetLive(conv);
   checkBudget();
   return msg.error || msg.cancelled ? null : msg;
 }
@@ -831,13 +940,30 @@ export async function runTransform(op: ImageOp, src: string, prompt = ""): Promi
   return msg?.generated?.[0] ?? null;
 }
 
+/** Arrête l'exécution de la conversation affichée (Échap, bouton d'arrêt). */
 export async function stop() {
-  const b = state.busy;
+  const run = state.current ? runFor(state.current.id) : undefined;
+  if (run) await stopRun(run);
+}
+
+/** Arrête une exécution, affichée ou non (panneau des tâches, suppression de conversation). */
+export async function stopRun(run: RunState) {
+  const b = run.busy;
   if (!b) return;
   b.stopped = true;
-  for (const resolve of [...state.approvals.values()]) resolve("deny");
+  for (const resolve of [...run.approvals.values()]) resolve("deny");
+  // En file d'attente : on la laisse passer, elle constate l'arrêt et se termine aussitôt.
+  const i = waiting.findIndex((w) => w.run === run);
+  if (i >= 0) {
+    running++;
+    waiting.splice(i, 1)[0].go();
+  }
   for (const id of [b.requestId, ...(b.extra ?? [])]) if (id) await api.cancel(id).catch(() => {});
+  runsChanged();
 }
+
+/** Arrête toutes les exécutions en cours. */
+export const stopAll = () => Promise.all(activeRuns().map(stopRun));
 
 
 el.composer.addEventListener("submit", (e) => {

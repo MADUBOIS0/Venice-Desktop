@@ -106,6 +106,8 @@ export interface RunState {
   /** Décisions d'approbation en attente, propres à ce run. */
   approvals: Map<string, (d: "allow" | "always" | "deny") => void>;
   lastRun: RunOutcome | null;
+  /** En file d'attente : le nombre maximal d'exécutions simultanées est atteint. */
+  queued?: boolean;
 }
 
 /** Décision d'approbation d'un outil, en attente de choix dans une carte. */
@@ -136,6 +138,16 @@ export const ensureRun = (convId: string): RunState => {
   }
   return r;
 };
+
+/** Exécutions actives (en cours ou en file d'attente), toutes conversations confondues. */
+export const activeRuns = (): RunState[] => [...state.runs.values()].filter((r) => r.busy);
+
+/** Conversation d'une exécution : l'objet vivant (modifié par la boucle), sinon celui affiché. */
+export const convOf = (id: string): Conversation | undefined =>
+  state.live.get(id) ?? (state.current?.id === id ? state.current : undefined);
+
+/** Vrai si la conversation est celle affichée (rendu du fil, barre d'activité, compteur). */
+export const shown = (conv: Conversation) => state.current === conv;
 
 export const state = {
   settings: null as unknown as Settings,
@@ -180,26 +192,25 @@ export const state = {
    * conversation a son propre run, ce qui permet à plusieurs agents de tourner en parallèle.
    */
   runs: new Map<string, RunState>(),
+  /**
+   * Conversations dont une exécution est en cours : l'objet en mémoire fait foi (la boucle le
+   * modifie et l'enregistre), il est réutilisé quand on rouvre la conversation au lieu d'une
+   * copie relue sur le disque, ce qui permet de changer de conversation pendant la génération.
+   */
+  live: new Map<string, Conversation>(),
+  // Accesseurs en lecture seule, liés à la conversation affichée : les exécutions écrivent
+  // directement dans leur `RunState`.
   get busy() {
     return state.current ? runFor(state.current.id)?.busy ?? null : null;
   },
-  set busy(v) {
-    if (state.current) ensureRun(state.current.id).busy = v;
-  },
   get approvals() {
-    return state.current ? ensureRun(state.current.id).approvals : EMPTY_APPROVALS;
+    return state.current ? runFor(state.current.id)?.approvals ?? EMPTY_APPROVALS : EMPTY_APPROVALS;
   },
   get activity() {
     return state.current ? runFor(state.current.id)?.activity ?? null : null;
   },
-  set activity(v) {
-    if (state.current) ensureRun(state.current.id).activity = v;
-  },
   get lastRun() {
     return state.current ? runFor(state.current.id)?.lastRun ?? null : null;
-  },
-  set lastRun(v) {
-    if (state.current) ensureRun(state.current.id).lastRun = v;
   },
   update: null as UpdateInfo | null,
   /** Projet affiché dans la barre latérale ("" = toutes les conversations). */

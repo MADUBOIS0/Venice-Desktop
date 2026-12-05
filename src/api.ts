@@ -34,6 +34,8 @@ export interface Settings {
   commandTimeout: number;
   mcpAlwaysAllow: string[];
   maxSteps: number;
+  /** Exécutions simultanées au plus (au-delà : file d'attente). */
+  maxParallelRuns: number;
   /** Mode d'approbation des nouvelles sessions de code. */
   defaultPermission: PermissionMode;
   autoContinue: boolean;

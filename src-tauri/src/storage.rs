@@ -66,6 +66,8 @@ pub struct Settings {
     pub mcp_always_allow: Vec<String>,
     /// Nombre max d'étapes (appels au modèle) d'un tour de l'agent de code.
     pub max_steps: u32,
+    /// Nombre max d'exécutions (agents, générations) simultanées ; les suivantes attendent.
+    pub max_parallel_runs: u32,
     /// Mode d'approbation des nouvelles sessions de code : "ask", "acceptEdits" ou "auto".
     pub default_permission: String,
     /// Relance l'agent s'il s'arrête en annonçant une action sans l'exécuter.
@@ -191,6 +193,7 @@ impl Default for Settings {
             command_timeout: 120,
             mcp_always_allow: Vec::new(),
             max_steps: 100,
+            max_parallel_runs: 4,
             // Sécurité : écritures dans le projet auto-approuvées, commandes et écritures hors
             // projet soumises à approbation (pas d'exécution sans clic via une injection de prompt).
             default_permission: "acceptEdits".into(),

@@ -588,7 +588,7 @@ const DICT: Record<string, Entry> = {
   openReleasePage: { fr: "Ouvrir la page de la release", en: "Open the release page" },
   whatsNew: { fr: "Nouveautés", en: "What's new" },
   skipVersion: { fr: "Ignorer cette version", en: "Skip this version" },
-  waitForTask: { fr: "Attendez la fin de la tâche en cours avant d'installer la mise à jour.", en: "Wait for the current task to finish before installing the update." },
+  waitForTask: { fr: "Attendez la fin des tâches en cours avant d'installer la mise à jour.", en: "Wait for the running tasks to finish before installing the update." },
   versionAvailable: { fr: "Version", en: "Version" },
   versionAvailableMid: { fr: "disponible (installée :", en: "available (installed:" },
   upToDate: { fr: "À jour (version", en: "Up to date (version" },
@@ -845,9 +845,16 @@ const DICT: Record<string, Entry> = {
   projectSaved: { fr: "Projet « {name} » enregistré", en: "Project “{name}” saved" },
   projectDeleted: { fr: "Projet supprimé", en: "Project deleted" },
   clickAgainToConfirm: { fr: "Cliquer à nouveau pour confirmer", en: "Click again to confirm" },
-  stopBeforeSwitch: { fr: "Arrêtez la génération en cours avant de changer de conversation.", en: "Stop the current generation before switching conversations." },
-  stopBeforeNew: { fr: "Arrêtez la génération en cours d'abord.", en: "Stop the current generation first." },
   toolsWord: { fr: "outils", en: "tools" },
+
+  // ---------------------------------------------------------------- exécutions parallèles
+  maxParallelRuns: { fr: "Tâches simultanées max", en: "Max simultaneous tasks" },
+  maxParallelRunsHint: { fr: "Au-delà, les nouvelles tâches attendent qu'une autre se termine.", en: "Beyond this, new tasks wait for another one to finish." },
+  queuedWaiting: { fr: "En file d'attente", en: "Queued" },
+  queuedDetail: { fr: "{n} tâches en cours (max {max})", en: "{n} tasks running (max {max})" },
+  bgApprovalNeeded: { fr: "« {title} » attend votre approbation", en: "“{title}” needs your approval" },
+  bgRunDone: { fr: "« {title} » : {text}", en: "“{title}”: {text}" },
+  // (tasks-ui.ts : clés du panneau des tâches ci-dessous)
 
   // ---------------------------------------------------------------- run.ts
   autoContinueText: { fr: "Continue : exécute directement les actions annoncées avec les outils, sans les décrire.", en: "Continue: directly execute the announced actions with the tools, without describing them." },

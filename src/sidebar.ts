@@ -3,11 +3,11 @@ import { api, type Kind, type Project } from "./api";
 import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
 import { findProject, openProjectDialog, projectList } from "./projects-ui";
-import { defaultModelFor, el, errMsg, opts, projectWorkspace, state } from "./state";
+import { convOf, defaultModelFor, el, errMsg, opts, projectWorkspace, runFor, state } from "./state";
 import { fillTopModelSelect, icons, toast } from "./ui";
-import { renderChrome, setOpt } from "./chrome";
+import { renderChrome, setOpt, updateComposerState } from "./chrome";
 import { renderConversation } from "./thread";
-import { stop } from "./run";
+import { markDeleted, stopRun } from "./run";
 import { locale, t } from "./i18n";
 
 // ---------------------------------------------------------------- barre latérale
@@ -42,7 +42,9 @@ export function renderSidebar() {
       html += `<div class="group">${escapeHtml(b)}</div>`;
       bucket = b;
     }
-    const active = (c.id === state.current?.id ? " active" : "") + (state.busy && c.id === state.current?.id ? " running" : "");
+    // Exécution en cours (affichée ou en arrière-plan), et approbation en attente.
+    const run = runFor(c.id);
+    const active = (c.id === state.current?.id ? " active" : "") + (run?.busy ? " running" : "") + (run?.busy && run.approvals.size ? " waiting" : "");
     const subParts = [
       c.workspace ? workspaceLabel(c.workspace).name : "",
       !pf && c.projectId ? (findProject(c.projectId)?.name ?? "") : "",
@@ -184,7 +186,11 @@ el.convList.addEventListener("click", async (ev) => {
       setTimeout(() => btn.classList.remove("confirm"), 3000);
       return;
     }
-    if (state.busy && state.current?.id === id) await stop();
+    const run = runFor(id);
+    // L'exécution arrêtée ne doit pas réenregistrer la conversation supprimée.
+    markDeleted(id);
+    if (run?.busy) await stopRun(run);
+    state.live.delete(id);
     await api.deleteConversation(id);
     if (state.current?.id === id) newChat();
     await refreshConvs();
@@ -205,7 +211,9 @@ el.convList.addEventListener("click", async (ev) => {
       done = true;
       const title = input.value.trim();
       if (save && title) {
-        const conv = state.current?.id === id ? state.current : await api.loadConversation(id);
+        // Conversation en cours d'exécution : on renomme l'objet vivant, sinon le prochain
+        // enregistrement de la boucle écraserait le nouveau titre.
+        const conv = convOf(id) ?? (await api.loadConversation(id));
         conv.title = title;
         await api.saveConversation(conv);
         if (state.current?.id === id) el.title.textContent = title;
@@ -224,12 +232,9 @@ el.convList.addEventListener("click", async (ev) => {
 });
 
 export async function openConversation(id: string) {
-  if (state.busy) {
-    toast(t("stopBeforeSwitch"), true);
-    return;
-  }
   try {
-    state.current = await api.loadConversation(id);
+    // Une exécution en arrière-plan modifie son objet en mémoire : on l'affiche tel quel.
+    state.current = state.live.get(id) ?? (await api.loadConversation(id));
   } catch (e) {
     toast(errMsg(e), true);
     return;
@@ -241,15 +246,12 @@ export async function openConversation(id: string) {
   if (state.current.workspace) api.touchWorkspace(state.current.workspace).catch(() => {});
   renderSidebar();
   renderConversation();
+  updateComposerState();
   el.input.focus();
 }
 
 
 export function newChat() {
-  if (state.busy) {
-    toast(t("stopBeforeNew"), true);
-    return;
-  }
   // Le mode Image est conservé d'une conversation à l'autre.
   // Le mode de création (image, vidéo, musique) est conservé d'une conversation à l'autre.
   const media = state.mode === "chat" ? (state.mediaMode ?? "") : "";
@@ -269,5 +271,6 @@ export function newChat() {
   fillTopModelSelect();
   renderSidebar();
   renderConversation();
+  updateComposerState();
   el.input.focus();
 }
