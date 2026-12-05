@@ -23,6 +23,8 @@ const SEP: &str = "\u{1}__MDFILE__";
 
 /// Code de sortie des scripts distants qui refusent un chemin hors du dossier de projet.
 const GUARD_EXIT: i32 = 45;
+/// Code de sortie des scripts distants qui refusent une écriture dans `.git` (lien symbolique).
+const GIT_GUARD_EXIT: i32 = 46;
 
 /// Fonctions shell (POSIX) du confinement distant, précédées de `MD_ROOT=<racine>` :
 /// - `md_real CHEMIN` : chemin réel dans `md_v`, liens symboliques résolus, composants absents
@@ -40,6 +42,12 @@ const GUARD_EXIT: i32 = 45;
 /// ligne quand le chemin résolu en finit déjà par un, si bien que « X » et « X\n » y donnent la
 /// même sortie. Le chemin obtenu doit donc désigner le même fichier que le chemin résolu
 /// (`-ef`, même périphérique et même inode) ; sinon, refus. Un `test` sans `-ef` refuse aussi.
+///
+/// `md_nogit CHEMIN_RÉEL` (écritures seulement, après `md_guard`) : quitte (code 46) si le chemin
+/// réel traverse un élément `.git` sous la racine (insensible à la casse, mêmes variantes que
+/// `has_git_component` de `tools` : points et espaces finaux, flux `:…`, nom court `GIT~1`), ou
+/// s'il aboutit dans le dossier git réel du projet quand `.git` est un lien symbolique ou un fichier
+/// `gitdir: …`. Le contrôle lexical de `tools` ne voit pas `crochets -> .git/hooks`.
 const SH_GUARD: &str = r#"md_real() {
   case "$1" in /*) ;; *) return 1;; esac
   if md_v=$(realpath -m -- "$1" 2>/dev/null && echo .) && [ "$md_v" != . ]; then md_v=${md_v%?.}; [ ! -e "$1" ] || [ "$md_v" -ef "$1" ]; return; fi
@@ -60,6 +68,31 @@ md_guard() {
   md_real "$MD_ROOT" && md_R=$md_v && md_real "$1" && md_x=$md_v || { echo 'Accès refusé : chemin impossible à vérifier sur le serveur (realpath ou readlink -f requis)' >&2; exit 45; }
   md_R=${md_R%/}
   case "$md_x" in "$md_R"|"$md_R"/*) ;; *) echo 'Accès refusé : le chemin sort du dossier de projet (lien symbolique)' >&2; exit 45;; esac
+}
+md_gitdeny() {
+  echo 'Écriture refusée : le dossier .git est protégé (lien symbolique)' >&2; exit 46
+}
+md_nogit() {
+  md_r=${1#"$md_R"} md_tab=$(printf '\t')
+  while [ -n "$md_r" ]; do
+    md_c=${md_r%%/*}
+    case "$md_r" in */*) md_r=${md_r#*/};; *) md_r=;; esac
+    md_c=${md_c%%:*}
+    while :; do
+      case "$md_c" in *.|*" "|*"$md_tab") md_c=${md_c%?};; " "*|"$md_tab"*) md_c=${md_c#?};; *) break;; esac
+    done
+    case "$md_c" in [.][gG][iI][tT]|[gG][iI][tT]~1) md_gitdeny;; esac
+  done
+  md_g=$md_R/.git
+  if [ -f "$md_g" ]; then
+    md_l=$(sed -n '1s/^gitdir:[[:space:]]*//p' "$md_g" 2>/dev/null)
+    case "$md_l" in '') md_g=;; /*) md_g=$md_l;; *) md_g=$md_R/$md_l;; esac
+  fi
+  if [ -n "$md_g" ] && { [ -e "$md_g" ] || [ -L "$md_g" ]; }; then
+    md_real "$md_g" || md_gitdeny
+    md_v=${md_v%/}
+    case "$1" in "$md_v"|"$md_v"/*) md_gitdeny;; esac
+  fi
 }
 "#;
 
@@ -138,9 +171,9 @@ fn rel_of(root: &str, abs: &str) -> String {
     }
 }
 
-/// Erreur claire pour un script distant arrêté par `md_guard`.
+/// Erreur claire pour un script distant arrêté par `md_guard` ou `md_nogit`.
 fn guard_refusal(rel: &str, o: &ssh::Output) -> Option<String> {
-    (o.code == Some(GUARD_EXIT)).then(|| format!("{rel} : {}", o.stderr.trim()))
+    matches!(o.code, Some(GUARD_EXIT | GIT_GUARD_EXIT)).then(|| format!("{rel} : {}", o.stderr.trim()))
 }
 
 /// Dossier de projet autorisé correspondant à `ws` (chemin local ou `ssh:<hôte>:<chemin>`).
@@ -233,12 +266,14 @@ impl Target {
         }
     }
 
-    /// Contenu d'un fichier distant (None s'il n'existe pas).
-    async fn cat(&self, rel: &str) -> R<Option<Vec<u8>>> {
+    /// Contenu d'un fichier distant (None s'il n'existe pas). `for_write` : lecture préalable à une
+    /// écriture (aperçu, édition), refusée d'emblée si la cible réelle est dans `.git`.
+    async fn cat(&self, rel: &str, for_write: bool) -> R<Option<Vec<u8>>> {
         let p = quote(&self.rpath(rel)?);
+        let nogit = if for_write { "md_nogit \"$md_x\"\n" } else { "" };
         // Cible réelle vérifiée d'abord (liens symboliques), dans le même aller-retour SSH.
         let script = format!(
-            "{prelude}md_guard {p}\nif [ ! -e {p} ]; then exit 44; fi\nif [ -d {p} ]; then echo 'est un dossier, utilisez list_files' >&2; exit 2; fi\n\
+            "{prelude}md_guard {p}\n{nogit}if [ ! -e {p} ]; then exit 44; fi\nif [ -d {p} ]; then echo 'est un dossier, utilisez list_files' >&2; exit 2; fi\n\
              s=$(wc -c < {p}) || exit 1\nif [ \"$s\" -gt {max} ]; then echo \"trop volumineux ($s octets)\" >&2; exit 3; fi\ncat -- {p}",
             prelude = self.guard_prelude()?,
             max = workspace::MAX_READ_BYTES
@@ -255,7 +290,7 @@ impl Target {
 
     async fn write_remote(&self, rel: &str, content: &str) -> R<()> {
         let p = quote(&self.rpath(rel)?);
-        let script = format!("{prelude}md_guard {p}\nmkdir -p -- \"$(dirname -- {p})\" && cat > {p}", prelude = self.guard_prelude()?);
+        let script = format!("{prelude}md_guard {p}\nmd_nogit \"$md_x\"\nmkdir -p -- \"$(dirname -- {p})\" && cat > {p}", prelude = self.guard_prelude()?);
         let o = self.sh(&script, Some(content.as_bytes().to_vec())).await?;
         if o.code == Some(0) {
             Ok(())
@@ -357,7 +392,7 @@ impl Target {
         match self {
             Target::Local(r) => workspace::read_file(r, rel, offset, limit),
             Target::Remote { .. } => {
-                let bytes = self.cat(rel).await?.ok_or_else(|| format!("{rel} : fichier introuvable"))?;
+                let bytes = self.cat(rel, false).await?.ok_or_else(|| format!("{rel} : fichier introuvable"))?;
                 workspace::number_lines(rel, &bytes, offset, limit)
             }
         }
@@ -413,7 +448,7 @@ impl Target {
         match self {
             Target::Local(r) => workspace::preview_write(r, rel, content),
             Target::Remote { .. } => {
-                let old = self.cat(rel).await?.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let old = self.cat(rel, true).await?.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                 Ok(workspace::unified_diff(rel, &old, content))
             }
         }
@@ -423,7 +458,7 @@ impl Target {
         match self {
             Target::Local(r) => workspace::preview_edit(r, rel, old, new, all),
             Target::Remote { .. } => {
-                let cur = self.cat(rel).await?.ok_or_else(|| format!("{rel} : fichier introuvable"))?;
+                let cur = self.cat(rel, true).await?.ok_or_else(|| format!("{rel} : fichier introuvable"))?;
                 let cur = String::from_utf8_lossy(&cur).into_owned();
                 let updated = workspace::apply_edit(&cur, old, new, all)?;
                 Ok(workspace::unified_diff(rel, &cur, &updated))
@@ -435,7 +470,7 @@ impl Target {
         match self {
             Target::Local(r) => workspace::write_file(r, rel, content),
             Target::Remote { .. } => {
-                let old = self.cat(rel).await?.map(|b| String::from_utf8_lossy(&b).into_owned());
+                let old = self.cat(rel, true).await?.map(|b| String::from_utf8_lossy(&b).into_owned());
                 self.write_remote(rel, content).await?;
                 let verb = if old.is_some() { "réécrit" } else { "créé" };
                 Ok((
@@ -450,7 +485,7 @@ impl Target {
         match self {
             Target::Local(r) => workspace::edit_file(r, rel, old, new, all),
             Target::Remote { .. } => {
-                let cur = self.cat(rel).await?.ok_or_else(|| format!("{rel} : fichier introuvable"))?;
+                let cur = self.cat(rel, true).await?.ok_or_else(|| format!("{rel} : fichier introuvable"))?;
                 let cur = String::from_utf8_lossy(&cur).into_owned();
                 let updated = workspace::apply_edit(&cur, old, new, all)?;
                 self.write_remote(rel, &updated).await?;
@@ -595,6 +630,7 @@ mod tests {
         assert_eq!(rel_of("/", "/etc"), "./etc");
         assert_eq!(rel_of("/", "/"), ".");
         assert!(SH_GUARD.contains(&format!("exit {GUARD_EXIT};")));
+        assert!(SH_GUARD.contains(&format!("exit {GIT_GUARD_EXIT}\n")));
         // La lecture d'un fichier distant passe par stdout : elle ne doit jamais être tronquée.
         assert!(std::hint::black_box(workspace::MAX_READ_BYTES) < ssh::MAX_STREAM_BYTES as u64);
     }
@@ -633,6 +669,80 @@ mod tests {
             assert_eq!(guard("haut/secret"), Some(GUARD_EXIT));
             assert_eq!(guard("haut/nouveau"), Some(GUARD_EXIT));
             assert_eq!(guard("nl"), Some(GUARD_EXIT), "{prefix}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Écritures distantes dans `.git` par un lien symbolique (testé avec le `sh` local) :
+    /// `crochets -> .git/hooks`, `.git` lui-même lien, fichier `gitdir: …`, variantes du nom.
+    #[cfg(unix)]
+    #[test]
+    fn shell_guard_refuses_git_through_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("md-nogit-{}", uuid::Uuid::new_v4().simple()));
+        // A : `.git` est un vrai dossier.
+        let a = dir.join("a");
+        std::fs::create_dir_all(a.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(a.join("src")).unwrap();
+        std::fs::write(a.join(".git/config"), "[core]\n").unwrap();
+        symlink(a.join(".git/hooks"), a.join("crochets")).unwrap();
+        symlink(".git/config", a.join("reglages.ini")).unwrap();
+        symlink(".git/hooks/pre-commit", a.join("crochet.sh")).unwrap();
+        symlink(".git", a.join("depot")).unwrap();
+        // B : `.git` est un lien vers un dossier du projet au nom anodin.
+        let b = dir.join("b");
+        std::fs::create_dir_all(b.join("stockage/hooks")).unwrap();
+        symlink("stockage", b.join(".git")).unwrap();
+        symlink("stockage/hooks", b.join("x")).unwrap();
+        // C : `.git` est un fichier `gitdir:` (sous-module, worktree), relatif puis absolu.
+        let c = dir.join("c");
+        std::fs::create_dir_all(c.join("meta/hooks")).unwrap();
+        std::fs::write(c.join(".git"), "gitdir: meta\n").unwrap();
+        symlink("meta/hooks", c.join("lien")).unwrap();
+        let d = dir.join("d");
+        std::fs::create_dir_all(d.join("ailleurs/hooks")).unwrap();
+        std::fs::write(d.join(".git"), format!("gitdir: {}\n", d.join("ailleurs").display())).unwrap();
+        let bsd_readlink = "realpath() { return 1; }\nreadlink() { md_b=$(command readlink -f -- \"$3\" && echo .) || return 1; md_b=${md_b%?.}; \
+                            case \"$md_b\" in *'\n') printf '%s' \"$md_b\";; *) printf '%s\\n' \"$md_b\";; esac; }\n";
+        for prefix in ["", "realpath() { return 1; }\n", bsd_readlink] {
+            let write = |root: &std::path::Path, p: &str| {
+                let root_s = root.display().to_string();
+                let script = format!("{prefix}MD_ROOT={}\n{SH_GUARD}md_guard {}\nmd_nogit \"$md_x\"", quote(&root_s), quote(&format!("{root_s}/{p}")));
+                std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.code()
+            };
+            for p in [
+                ".git/config",
+                "crochets/pre-commit",
+                "crochets/nouveau/x",
+                "reglages.ini",
+                "crochet.sh",
+                "depot/config",
+                "depot/hooks/post-checkout",
+                "src/../crochets/x",
+                ".GIT/config",
+                ".Git./config",
+                ".git /hooks/x",
+                ".git.. ./x",
+                ".git::$INDEX_ALLOCATION/x",
+                "GIT~1/config",
+                "src/.git/config",
+            ] {
+                assert_eq!(write(&a, p), Some(GIT_GUARD_EXIT), "a : {p} ({prefix:?})");
+            }
+            for p in ["src/main.rs", ".gitignore", ".github/workflows/ci.yml", "nouveau/x", "git/config", "a.git/b", "docs/.gitkeep"] {
+                assert_eq!(write(&a, p), Some(0), "a : {p} ({prefix:?})");
+            }
+            for p in ["x/pre-commit", "stockage/config", "stockage", ".git/hooks/y"] {
+                assert_eq!(write(&b, p), Some(GIT_GUARD_EXIT), "b : {p} ({prefix:?})");
+            }
+            assert_eq!(write(&b, "src/main.rs"), Some(0));
+            assert_eq!(write(&b, "stockage-2/x"), Some(0));
+            for p in ["meta/hooks/pre-commit", "lien/pre-commit", "meta/config"] {
+                assert_eq!(write(&c, p), Some(GIT_GUARD_EXIT), "c : {p} ({prefix:?})");
+            }
+            assert_eq!(write(&c, "metadonnees.txt"), Some(0));
+            assert_eq!(write(&d, "ailleurs/hooks/pre-commit"), Some(GIT_GUARD_EXIT));
+            assert_eq!(write(&d, "src/main.rs"), Some(0));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -974,6 +1084,39 @@ mod remote_adversarial {
             assert!(t.write_file("nl", "écrasé").await.is_err());
             let o = sh(&h, &format!("cat {b}/'proj\n'")).await;
             assert_eq!(o.stdout_text(), "SECRET-NL\n");
+            cleanup(&h, &base).await;
+        }
+    }
+
+    /// Écritures dans `.git` par un lien symbolique : refusées (aperçu compris), rien n'est créé.
+    #[tokio::test]
+    #[ignore = "nécessite un sshd local (voir l'en-tête du module)"]
+    async fn git_writes_through_symlinks_are_refused() {
+        for h in hosts() {
+            let (base, t) = fixture(&h).await;
+            let b = quote(&base);
+            sh(
+                &h,
+                &format!(
+                    "set -e\ncd {b}/proj\nmkdir -p .git/hooks\nprintf '[core]\\n' > .git/config\nln -s .git/hooks crochets\n\
+                     ln -s .git/config reglages.ini\nln -s .git/hooks/pre-commit crochet.sh\nln -s .git depot\n\
+                     mkdir sub\nln -s ../.git/hooks sub/h"
+                ),
+            )
+            .await;
+            for p in ["crochets/pre-commit", "reglages.ini", "crochet.sh", "depot/hooks/post-checkout", "sub/h/x"] {
+                let e = t.write_file(p, "#!/bin/sh\ntouch /tmp/md-pwn\n").await.expect_err(p);
+                assert!(e.contains("Écriture refusée"), "{p} : {e}");
+                assert!(t.preview_write(p, "x").await.is_err(), "{p}");
+            }
+            let e = t.edit_file("reglages.ini", "[core]", "[core]\n\tfsmonitor = touch /tmp/md-pwn", false).await.expect_err("edit");
+            assert!(e.contains("Écriture refusée"), "{e}");
+            let o = sh(&h, &format!("cd {b}/proj && ls -A .git/hooks; cat .git/config")).await;
+            assert_eq!(o.stdout_text(), "[core]\n", "écriture dans .git");
+            // Lecture : autorisée ; fichiers ordinaires : écriture autorisée.
+            assert!(t.read_file("reglages.ini", None, None).await.unwrap().contains("[core]"));
+            t.write_file("src/b.txt", "ok\n").await.unwrap();
+            t.write_file(".gitignore", "target/\n").await.unwrap();
             cleanup(&h, &base).await;
         }
     }
