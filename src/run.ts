@@ -1,6 +1,6 @@
 // Envoi des messages et boucle d'agent : streaming, outils, approbations, contexte et consommation.
 import { api, type ApiMessage, type Conversation, type ImageRequest, type Message, type ModelInfo, type ToolCallRec, type Usage } from "./api";
-import { COMPACT_PROMPT, looksUnfinished, needsApproval, toApiMessages, toolLabel } from "./agent";
+import { COMPACT_PROMPT, looksUnfinished, toApiMessages, toolLabel } from "./agent";
 import { addUsage, contextTokens, conversationUsage, fmtCost, fmtDuration, fmtTokens, today, usageOf } from "./usage";
 import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
@@ -430,12 +430,16 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       return "stopped";
     }
 
-    const risk = state.risks.get(tc.name) ?? guessRisk(tc.name);
+    // Décision d'approbation prise par le backend, qui la revérifie à l'exécution : un appel
+    // risqué n'est exécuté qu'avec le jeton accordé par l'utilisateur pour cet appel précis.
+    const mode = conv.permissionMode ?? "ask";
+    const policy = await api.toolApproval(ctx, mode, tc.name, tc.arguments).catch(() => null);
+    const risk = policy?.risk ?? state.risks.get(tc.name) ?? guessRisk(tc.name);
     // Accès système : un chemin hors du projet demande une approbation renforcée.
-    if (ctx.system && (risk === "read" || risk === "write")) {
-      tc.outside = (await api.toolOutside(ctx, tc.name, tc.arguments).catch(() => null)) ?? undefined;
-    }
-    if (needsApproval(risk, tc.name, conv.permissionMode ?? "ask", state.settings, !!tc.outside, !!ctx.workspace)) {
+    tc.outside = policy?.outside ?? undefined;
+    let approval: string | null = null;
+    // Décision indisponible : on demande (par prudence).
+    if (policy?.required ?? true) {
       if (risk === "write") {
         try {
           tc.diff = (await api.previewTool(ctx, tc.name, tc.arguments)) ?? undefined;
@@ -462,12 +466,14 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       if (decision === "always") {
         if (risk === "mcp") {
           state.settings.mcpAlwaysAllow = [...new Set([...state.settings.mcpAlwaysAllow, tc.name])];
-          api.saveSettings(state.settings).catch((e) => toast(errMsg(e), true));
+          // Attendu : le backend relit cette liste pour les appels suivants.
+          await api.saveSettings(state.settings).catch((e) => toast(errMsg(e), true));
         } else if (risk === "write" && !tc.outside) {
           conv.permissionMode = "acceptEdits";
           renderChrome();
         }
       }
+      approval = await api.approveTool(ctx, tc.name, tc.arguments).catch(() => null);
     }
 
     tc.status = "running";
@@ -476,7 +482,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
     const requestId = uid();
     if (run.busy) Object.assign(run.busy, { requestId, msgId: msg.id });
     try {
-      const out = await api.runTool(requestId, ctx, tc.name, tc.arguments);
+      const out = await api.runTool(requestId, ctx, tc.name, tc.arguments, mode, approval);
       tc.result = out.content;
       tc.status = out.isError ? "error" : "done";
       if (out.diff) tc.diff = out.diff;

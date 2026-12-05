@@ -438,23 +438,47 @@ async fn preview_tool(app: AppHandle, ctx: ToolContext, name: String, arguments:
     tools::preview(&ctx, &storage::load_workspaces(&app), &storage::load_ssh_hosts(&app), &name, &arguments).await
 }
 
-/// Chemin hors du dossier de projet visé par un appel (accès système), pour exiger l'approbation.
-#[tauri::command]
-fn tool_outside(app: AppHandle, ctx: ToolContext, name: String, arguments: String) -> CmdResult<Option<String>> {
-    tools::outside(&ctx, &storage::load_workspaces(&app), &storage::load_ssh_hosts(&app), &name, &arguments)
+/// Politique d'approbation d'un appel : risque d'après le registre, chemin hors du projet
+/// (accès système) et mode de la session. La même règle sert à l'interface et à `run_tool`.
+fn approval_policy(app: &AppHandle, mcp: &McpManager, settings: &Settings, ctx: &ToolContext, mode: tools::PermissionMode, name: &str, arguments: &str) -> tools::Approval {
+    let risk = tools::risk_of(mcp, &shell::detect(&settings.shell), name);
+    // Chemin invalide ou dossier non autorisé : l'exécution échouera de toute façon.
+    let outside = tools::outside(ctx, &storage::load_workspaces(app), &storage::load_ssh_hosts(app), name, arguments).ok().flatten();
+    tools::Approval::new(ctx, risk, outside, mode, &settings.mcp_always_allow, name)
 }
 
+/// L'appel exige-t-il l'accord de l'utilisateur ? (décision du backend, affichée par l'interface)
+#[tauri::command]
+fn tool_approval(app: AppHandle, mcp: State<'_, Arc<McpManager>>, ctx: ToolContext, mode: tools::PermissionMode, name: String, arguments: String) -> tools::Approval {
+    let settings = storage::load_settings(&app).unwrap_or_default();
+    approval_policy(&app, &mcp, &settings, &ctx, mode, &name, &arguments)
+}
+
+/// L'utilisateur a autorisé cet appel précis : jeton à usage unique à présenter à `run_tool`.
+#[tauri::command]
+fn approve_tool(approvals: State<'_, tools::Approvals>, ctx: ToolContext, name: String, arguments: String) -> String {
+    approvals.grant(&ctx, &name, &arguments)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn run_tool(
     app: AppHandle,
     streams: State<'_, Streams>,
     mcp: State<'_, Arc<McpManager>>,
+    approvals: State<'_, tools::Approvals>,
     request_id: String,
     ctx: ToolContext,
     name: String,
     arguments: String,
+    mode: tools::PermissionMode,
+    approval: Option<String>,
 ) -> CmdResult<ToolOutput> {
     let settings = storage::load_settings(&app)?;
+    // L'approbation est revérifiée ici : l'interface (ou un modèle) ne peut pas faire exécuter
+    // un appel risqué sans un jeton accordé pour cet appel exact.
+    let policy = approval_policy(&app, &mcp, &settings, &ctx, mode, &name, &arguments);
+    approvals.authorize(policy.required, approval.as_deref(), &ctx, &name, &arguments)?;
     let approved = storage::load_workspaces(&app);
     let hosts = storage::load_ssh_hosts(&app);
     let project = ctx.project.as_deref().and_then(|id| storage::load_project(&app, id).ok());
@@ -1177,6 +1201,7 @@ pub fn run() {
         .manage(Streams::default())
         .manage(E2eeSessions::default())
         .manage(Dictation::default())
+        .manage(tools::Approvals::default())
         .manage(Arc::new(McpManager::default()))
         .setup(|app| {
             // Chiffrement des données locales : activé avant tout accès aux conversations,
@@ -1229,7 +1254,8 @@ pub fn run() {
             cancel_stream,
             tool_definitions,
             preview_tool,
-            tool_outside,
+            tool_approval,
+            approve_tool,
             run_tool,
             pick_workspace,
             list_workspaces,

@@ -434,12 +434,20 @@ export interface ToolContext {
   project?: string;
 }
 
-/** `net` : requête vers une URL choisie par le modèle (fetch_url), approuvée en mode Code. */
+/** `net` : requête vers une URL ou recherche choisie par le modèle (fetch_url, web_search), approuvée en mode Code. */
 export type Risk = "read" | "write" | "exec" | "net" | "mcp";
 
 export interface ToolDef {
   definition: { type: "function"; function: { name: string; description: string; parameters: unknown } };
   risk: Risk;
+}
+
+/** Décision d'approbation d'un appel, prise par le backend. */
+export interface ToolApproval {
+  risk: Risk;
+  /** Chemin absolu visé hors du dossier de projet (accès système). */
+  outside: string | null;
+  required: boolean;
 }
 
 export interface ToolOutput {
@@ -609,12 +617,15 @@ export const api = {
   },
 
   toolDefinitions: (ctx: ToolContext) => invoke<ToolDef[]>("tool_definitions", { ctx }),
-  toolOutside: (ctx: ToolContext, name: string, args: string) =>
-    invoke<string | null>("tool_outside", { ctx, name, arguments: args }),
+  /** Décision d'approbation du backend (seule source de vérité, revérifiée par `runTool`). */
+  toolApproval: (ctx: ToolContext, mode: PermissionMode, name: string, args: string) =>
+    invoke<ToolApproval>("tool_approval", { ctx, mode, name, arguments: args }),
+  /** Accord de l'utilisateur pour cet appel exact : jeton à usage unique pour `runTool`. */
+  approveTool: (ctx: ToolContext, name: string, args: string) => invoke<string>("approve_tool", { ctx, name, arguments: args }),
   previewTool: (ctx: ToolContext, name: string, args: string) =>
     invoke<string | null>("preview_tool", { ctx, name, arguments: args }),
-  runTool: (requestId: string, ctx: ToolContext, name: string, args: string) =>
-    invoke<ToolOutput>("run_tool", { requestId, ctx, name, arguments: args }),
+  runTool: (requestId: string, ctx: ToolContext, name: string, args: string, mode: PermissionMode, approval: string | null) =>
+    invoke<ToolOutput>("run_tool", { requestId, ctx, name, arguments: args, mode, approval }),
 
   pickWorkspace: () => invoke<string | null>("pick_workspace"),
   listWorkspaces: () => invoke<string[]>("list_workspaces"),

@@ -1,6 +1,6 @@
 // Logique « agent » indépendante du DOM : invites système, conversion vers l'API,
 // politique d'approbation et rendu des cartes d'outils.
-import type { ApiMessage, Conversation, InstructionFile, PermissionMode, Project, Risk, Settings, ToolCallRec } from "./api";
+import type { ApiMessage, Conversation, InstructionFile, Project, Risk, Settings, ToolCallRec } from "./api";
 import { escapeHtml } from "./markdown";
 import { locale, t } from "./i18n";
 
@@ -163,30 +163,8 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
   return out;
 }
 
-/**
- * Faut-il demander à l'utilisateur avant d'exécuter cet appel ?
- * `outside` : le chemin sort du dossier de projet (accès système) — écritures toujours approuvées
- * (sauf mode Autonome), lectures approuvées en mode « Tout demander ».
- * `workspace` : la conversation a accès à un dossier de projet (local ou SSH). Une requête réseau
- * (`net`, fetch_url) pourrait alors exfiltrer des fichiers lus (injection de prompt) : elle est
- * approuvée, sauf mode Autonome. Sans dossier (chat simple), elle reste libre.
- */
-export function needsApproval(risk: Risk, name: string, mode: PermissionMode, settings: Settings, outside = false, workspace = false): boolean {
-  if (mode === "auto") return false;
-  if (outside && (risk === "write" || (risk === "read" && mode === "ask"))) return true;
-  switch (risk) {
-    case "read":
-      return false;
-    case "write":
-      return mode === "ask";
-    case "exec":
-      return true;
-    case "net":
-      return workspace;
-    case "mcp":
-      return !settings.mcpAlwaysAllow.includes(name);
-  }
-}
+// L'approbation des appels est décidée par le backend (`needs_approval`, src-tauri/src/tools.rs),
+// qui la revérifie à l'exécution.
 
 // ---------------------------------------------------------------- rendu
 
@@ -278,10 +256,25 @@ const STATUS_LABEL = (): Record<ToolCallRec["status"], string> => ({
  */
 function suspiciousCommand(cmd: string): boolean {
   if (cmd.length > 200 || /[\r\n]/.test(cmd) || /\s{8,}/.test(cmd)) return true;
-  // Espaces de largeur nulle, marques et contrôles bidirectionnels, BOM.
+  // Espaces de largeur nulle, marques et contrôles bidirectionnels (dont la marque de lettre arabe
+  // U+061C), BOM, trait d'union conditionnel (U+00AD), remplissages hangul invisibles et caractères
+  // de contrôle C0 (hors tabulation, CR et LF) ou DEL, qui peuvent effacer ou réécrire l'affichage.
   return [...cmd].some((c) => {
     const n = c.codePointAt(0) ?? 0;
-    return (n >= 0x200b && n <= 0x200f) || (n >= 0x202a && n <= 0x202e) || (n >= 0x2060 && n <= 0x2069) || n === 0xfeff;
+    return (
+      (n < 0x20 && n !== 0x09 && n !== 0x0a && n !== 0x0d) ||
+      n === 0x7f ||
+      n === 0x00ad ||
+      n === 0x061c ||
+      n === 0x115f ||
+      n === 0x1160 ||
+      n === 0x3164 ||
+      n === 0xffa0 ||
+      (n >= 0x200b && n <= 0x200f) ||
+      (n >= 0x202a && n <= 0x202e) ||
+      (n >= 0x2060 && n <= 0x2069) ||
+      n === 0xfeff
+    );
   });
 }
 
@@ -299,8 +292,10 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
   let approval = "";
   let fullValue = "";
   if (tc.status === "pending") {
-    // Approbation : la commande ou l'URL complète, jamais tronquée (le titre, lui, l'est).
-    const value = tc.name === "run_command" ? str(args.command) : tc.name === "fetch_url" ? str(args.url) : "";
+    // Approbation : la commande, l'URL ou la requête de recherche complète, jamais tronquée
+    // (le titre, lui, l'est).
+    const value =
+      tc.name === "run_command" ? str(args.command) : tc.name === "fetch_url" ? str(args.url) : tc.name === "web_search" ? str(args.query) : "";
     if (value) {
       const warn = tc.name === "run_command" && suspiciousCommand(value) ? `<div class="tool-warn">${t("commandSuspicious")}</div>` : "";
       fullValue = `<div class="tool-full">${warn}<pre class="tool-cmd">${escapeHtml(value)}</pre></div>`;
@@ -313,7 +308,13 @@ export function toolCardHtml(tc: ToolCallRec, risk: Risk | undefined): string {
           : "";
     const question = tc.outside
       ? `${risk === "write" ? t("modifyWord") : t("readWord")} <strong>${t("outsideProject")}</strong> : ${code(tc.outside, 200)} ?`
-      : risk === "exec" ? t("approveExec") : risk === "write" ? t("approveWrite") : risk === "net" ? t("approveNet") : t("approveCall");
+      : risk === "exec"
+        ? t("approveExec")
+        : risk === "write"
+          ? t("approveWrite")
+          : risk === "net"
+            ? tc.name === "web_search" ? t("approveSearch") : t("approveNet")
+            : t("approveCall");
     approval = `<div class="tool-approve${tc.outside ? " outside" : ""}">
       <span>${question}</span>
       <span class="row">

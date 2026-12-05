@@ -1,7 +1,8 @@
 // Tests de bout en bout des correctifs de sécurité de l'interface : désinfection du Markdown
-// produit par le modèle, images limitées aux data URL raster, approbation de fetch_url en mode
-// Code, commandes suspectes affichées en entier, mode d'approbation par défaut prudent, liens du
-// modèle ouverts uniquement dans le navigateur du système (http/https, quel que soit le geste).
+// produit par le modèle, images limitées aux data URL raster, approbation de fetch_url et de
+// web_search en mode Code, approbation revérifiée par le backend, commandes suspectes affichées en
+// entier, mode d'approbation par défaut prudent, liens du modèle ouverts uniquement dans le
+// navigateur du système (http/https, quel que soit le geste).
 //
 //   npx tauri build --debug --no-bundle
 //   xvfb-run -a node --test e2e/security.test.mjs
@@ -78,8 +79,9 @@ function storedConversations(data) {
 }
 
 test("sécurité de l'interface (réglages neufs)", async (t) => {
+  let workspace = "";
   const app = await launch(({ root, data, config }) => {
-    const workspace = join(root, "projet");
+    workspace = join(root, "projet");
     mkdirSync(join(workspace, "notes"), { recursive: true });
     writeFileSync(join(data, "workspaces.json"), JSON.stringify([workspace]));
     // Le harnais écrit defaultPermission « ask » : installation neuve simulée, sans cette clé.
@@ -128,6 +130,59 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
       await idle(d);
     });
 
+    await step("web_search en mode Code : approbation avec la requête complète", async () => {
+      const query = `météo ${"b".repeat(150)} SECRET-E2E-REQUETE`;
+      await send(d, `REQUÊTE WEB ${query}`);
+      await d.waitVisible('.tool.pending [data-approve="deny"]');
+      const card = await d.exec(() => {
+        const c = document.querySelector(".tool.pending");
+        return {
+          full: c.querySelector(".tool-full pre.tool-cmd")?.textContent,
+          title: c.querySelector(".tool-title").textContent,
+          question: c.querySelector(".tool-approve").innerText,
+        };
+      });
+      assert.equal(card.full, query, "requête complète affichée");
+      assert.ok(!card.title.includes("SECRET-E2E-REQUETE"), "le titre, lui, est tronqué");
+      assert.ok(card.question.includes("Lancer cette recherche web ?"), card.question);
+      await d.click('.tool.pending [data-approve="deny"]');
+      await d.waitText("#activity", "refusé");
+      await idle(d);
+    });
+
+    await step("backend : appel risqué sans approbation refusé (WebView ou modèle)", async () => {
+      // Appels directs à `run_tool`, sans passer par la carte d'approbation.
+      const call = (name, args, mode, approval = null) =>
+        d.exec(
+          (ws, name, args, mode, approval) =>
+            window.__TAURI_INTERNALS__
+              .invoke("run_tool", { requestId: `forge-${name}`, ctx: { workspace: ws, web: true, mcp: false }, name, arguments: JSON.stringify(args), mode, approval })
+              .then((o) => ({ ok: !o.isError, text: o.content }), (e) => ({ ok: false, text: String(e) })),
+          workspace,
+          name,
+          args,
+          mode,
+          approval,
+        );
+      const refused = [
+        ["run_command", { command: "echo pirate > notes/pirate.txt" }, "acceptEdits"],
+        ["write_file", { path: "notes/pirate.txt", content: "pirate" }, "ask"],
+        ["fetch_url", { url: "https://exemple.invalid/?vol=SECRET" }, "acceptEdits"],
+        ["web_search", { query: "vol SECRET" }, "acceptEdits"],
+        ["run_command", { command: "echo pirate > notes/pirate.txt" }, "ask", "jeton-invente"],
+      ];
+      for (const [name, args, mode, approval] of refused) {
+        const r = await call(name, args, mode, approval);
+        assert.equal(r.ok, false, `${name} (${mode}) exécuté sans approbation`);
+        assert.match(r.text, /exige l'approbation/, r.text);
+      }
+      assert.ok(!existsSync(join(workspace, "notes", "pirate.txt")), "rien d'écrit sans approbation");
+      // Approuvé d'office par le mode : l'écriture dans le projet reste possible sans jeton.
+      const ok = await call("write_file", { path: "notes/permis.txt", content: "permis" }, "acceptEdits");
+      assert.equal(ok.ok, true, ok.text);
+      assert.equal(readFileSync(join(workspace, "notes", "permis.txt"), "utf8"), "permis");
+    });
+
     await step("commande suspecte : avertissement et commande complète", async () => {
       for (const [kind, command] of Object.entries(SUSPECT_COMMANDS)) {
         await send(d, `SUSPECTE ${kind}`);
@@ -164,6 +219,14 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
       assert.equal(await d.exec(() => document.querySelectorAll("[data-approve]").length), 0);
       const status = await d.exec(() => document.querySelector(".tool[data-tc]").className);
       assert.match(status, /\b(done|error)\b/, status);
+      // web_search : même traitement, libre sans dossier de projet.
+      await d.click("#new-chat");
+      await send(d, "REQUÊTE WEB météo de demain");
+      await d.waitText("#messages", "Outil terminé");
+      await idle(d);
+      assert.equal(await d.exec(() => document.querySelectorAll("[data-approve]").length), 0);
+      const search = await d.exec(() => document.querySelector(".tool[data-tc]").className);
+      assert.match(search, /\b(done|error)\b/, search);
     });
 
     await step("Markdown du modèle : aucun élément de l'application injecté", async () => {
