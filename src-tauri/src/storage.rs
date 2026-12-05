@@ -464,9 +464,58 @@ fn read_samples(paths: &[PathBuf]) -> R<Vec<Vec<u8>>> {
     }
 }
 
-/// (Dé)chiffre les fichiers existants selon l'état du chiffrement. Renvoie le nombre de fichiers convertis.
+/// Âge à partir duquel un temporaire d'écriture atomique est considéré abandonné (plantage entre
+/// l'écriture et le renommage). Une écriture dure quelques millisecondes, quelques secondes pour
+/// un gros média : la marge protège celles d'un autre processus de l'application, qui ne tient
+/// pas notre verrou, et les écritures de ce processus faites sans lui (réglages, serveurs SSH).
+const ORPHAN_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Temporaire créé par `write_atomic` (voir `temp_path`) : `<nom>.<uuid en 32 hex>.tmp`.
+fn is_atomic_temp(p: &Path) -> bool {
+    let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".tmp")) else { return false };
+    let Some((base, id)) = stem.rsplit_once('.') else { return false };
+    !base.is_empty() && id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Supprime les temporaires abandonnés de `dirs`, plus anciens que `min_age`. Ils peuvent
+/// contenir des données personnelles, éventuellement en clair (écrits avant l'activation du
+/// chiffrement), et ne sont jamais relus : rien n'est perdu. Seuls les fichiers ordinaires au nom
+/// exact d'un temporaire sont touchés (jamais un lien, un dossier ou un autre fichier). À appeler
+/// sous le verrou du stockage. Renvoie le nombre de fichiers supprimés.
+fn remove_orphan_temps(dirs: &[PathBuf], min_age: std::time::Duration) -> usize {
+    let now = std::time::SystemTime::now();
+    let mut n = 0;
+    for e in dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flat_map(|rd| rd.flatten()) {
+        let p = e.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        // Date future (horloge modifiée) : `duration_since` échoue, le fichier est conservé.
+        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= min_age);
+        if meta.is_file() && is_atomic_temp(&p) && old && fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Dossiers où `write_atomic` écrit (réglages, données, conversations, projets, médias).
+fn storage_dirs(app: &AppHandle) -> R<Vec<PathBuf>> {
+    Ok(vec![
+        ensure_dir(app.path().app_config_dir().map_err(|e| e.to_string())?)?,
+        data_dir(app)?,
+        conv_dir(app)?,
+        projects_dir(app)?,
+        media_dir(app)?,
+    ])
+}
+
+/// (Dé)chiffre les fichiers existants selon l'état du chiffrement, après avoir supprimé les
+/// temporaires abandonnés. Renvoie le nombre de fichiers convertis.
 pub fn reseal_all(app: &AppHandle) -> R<usize> {
     let _lock = lock_storage();
+    let removed = remove_orphan_temps(&storage_dirs(app)?, ORPHAN_TEMP_AGE);
+    if removed > 0 {
+        eprintln!("stockage : {removed} fichier(s) temporaire(s) abandonné(s) supprimé(s)");
+    }
     let want = crate::vault::enabled();
     let mut n = 0;
     for p in secret_files(app)? {
@@ -1312,6 +1361,70 @@ mod tests {
         assert_eq!(json.parent(), Some(dir));
         assert!(json.file_name().unwrap().to_string_lossy().starts_with("abc.json."));
         assert_eq!(json.extension().and_then(|x| x.to_str()), Some("tmp"));
+    }
+
+    /// N5 (a) : un plantage entre l'écriture et le renommage laissait des `*.tmp` (parfois en
+    /// clair) pour toujours. Seuls les temporaires anciens sont supprimés : jamais une écriture en cours.
+    #[test]
+    fn orphan_temp_files_are_cleaned_but_not_fresh_ones() {
+        let dir = ensure_dir(std::env::temp_dir().join(format!("venice-tmp-{}", uuid::Uuid::new_v4().simple()))).unwrap();
+        let sub = ensure_dir(dir.join("conversations")).unwrap();
+        let age = |p: &Path, secs: u64| {
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        let make = |p: PathBuf, secs: u64| {
+            fs::write(&p, b"{\"title\":\"secret\"}").unwrap();
+            age(&p, secs);
+            p
+        };
+        let hour = 3600;
+        // Abandonnés (plus d'un quart d'heure) : supprimés, dans chaque dossier donné.
+        let orphan = make(temp_path(&dir.join("settings.json")), hour);
+        let orphan_conv = make(temp_path(&sub.join("abc.json")), hour);
+        let orphan_media = make(temp_path(&sub.join("m1.bin")), 2 * hour);
+        // Récent : peut-être en cours d'écriture par un autre processus, conservé.
+        let fresh = make(temp_path(&sub.join("def.json")), 5);
+        // Autres fichiers : jamais touchés, même anciens.
+        let kept: Vec<PathBuf> = [
+            "abc.json",
+            "notes.tmp",
+            "abc.json.tmp",
+            ".0123456789abcdef0123456789abcdef.tmp",
+            "abc.json.0123456789ABCDEF0123456789ABCDEF.tmp",
+            "abc.json.0123456789abcdef0123456789abcde.tmp",
+            "abc.json.0123456789abcdef0123456789abcdef.tmp.bak",
+        ]
+        .into_iter()
+        .map(|n| make(sub.join(n), hour))
+        .collect();
+        // Dossier au nom de temporaire : conservé.
+        let fake_dir = temp_path(&sub.join("x.json"));
+        fs::create_dir(&fake_dir).unwrap();
+        #[cfg(unix)]
+        let link = {
+            // Lien au nom de temporaire : supprimé ni lui ni sa cible.
+            let target = make(dir.join("cible.json"), hour);
+            let link = temp_path(&sub.join("lien.json"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (link, target)
+        };
+        assert!(is_atomic_temp(&orphan) && is_atomic_temp(&fresh) && is_atomic_temp(&fake_dir));
+        assert_eq!(remove_orphan_temps(&[dir.clone(), sub.clone(), dir.join("absent")], ORPHAN_TEMP_AGE), 3);
+        assert!(!orphan.exists() && !orphan_conv.exists() && !orphan_media.exists());
+        assert!(fresh.exists());
+        assert!(kept.iter().all(|p| p.exists()), "{kept:?}");
+        assert!(fake_dir.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&link.0).is_ok());
+            assert!(link.1.exists());
+        }
+        // Une fois ancien, le temporaire récent est supprimé à son tour.
+        age(&fresh, hour);
+        assert_eq!(remove_orphan_temps(std::slice::from_ref(&sub), ORPHAN_TEMP_AGE), 1);
+        assert!(!fresh.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
