@@ -1,6 +1,6 @@
 // Logique « agent » indépendante du DOM : invites système, conversion vers l'API,
 // politique d'approbation et rendu des cartes d'outils.
-import type { ApiMessage, Conversation, InstructionFile, PermissionMode, Project, Risk, Settings, ToolCallRec } from "./api";
+import type { ApiMessage, Conversation, InstructionFile, Project, Risk, Settings, ToolCallRec } from "./api";
 import { escapeHtml } from "./markdown";
 import { locale, t } from "./i18n";
 
@@ -163,30 +163,8 @@ export function toApiMessages(conv: Conversation, system: string): ApiMessage[] 
   return out;
 }
 
-/**
- * Faut-il demander à l'utilisateur avant d'exécuter cet appel ?
- * `outside` : le chemin sort du dossier de projet (accès système) — écritures toujours approuvées
- * (sauf mode Autonome), lectures approuvées en mode « Tout demander ».
- * `workspace` : la conversation a accès à un dossier de projet (local ou SSH). Une requête réseau
- * (`net`, fetch_url) pourrait alors exfiltrer des fichiers lus (injection de prompt) : elle est
- * approuvée, sauf mode Autonome. Sans dossier (chat simple), elle reste libre.
- */
-export function needsApproval(risk: Risk, name: string, mode: PermissionMode, settings: Settings, outside = false, workspace = false): boolean {
-  if (mode === "auto") return false;
-  if (outside && (risk === "write" || (risk === "read" && mode === "ask"))) return true;
-  switch (risk) {
-    case "read":
-      return false;
-    case "write":
-      return mode === "ask";
-    case "exec":
-      return true;
-    case "net":
-      return workspace;
-    case "mcp":
-      return !settings.mcpAlwaysAllow.includes(name);
-  }
-}
+// L'approbation des appels est décidée par le backend (`needs_approval`, src-tauri/src/tools.rs),
+// qui la revérifie à l'exécution.
 
 // ---------------------------------------------------------------- rendu
 

