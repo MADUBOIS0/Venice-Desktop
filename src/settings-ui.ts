@@ -4,12 +4,12 @@ import { aggregate, fmtCost, fmtTokens } from "./usage";
 import { escapeHtml } from "./markdown";
 import { loadProjects } from "./projects-ui";
 import { $, defaultModelFor, el, errMsg, state, uid } from "./state";
-import { applyTheme, autoModel, copy, fillModelSelect, fillTopModelSelect, loadModels, toast } from "./ui";
+import { applyTheme, autoModel, copy, fillModelSelect, fillTopModelSelect, loadModels, mcpStateLabel, toast } from "./ui";
 import { refreshConvs, renderSidebar } from "./sidebar";
 import { renderChrome } from "./chrome";
 import { renderWelcome, renderConversation } from "./thread";
 import { refreshPlan, renderAnalytics, renderPlanPanel } from "./plan";
-import { applyStaticI18n, setLang, t, locale, type Lang } from "./i18n";
+import { applyStaticI18n, onLangChange, setLang, t, locale, type Lang } from "./i18n";
 
 // ---------------------------------------------------------------- réglages
 
@@ -92,7 +92,7 @@ const s = {
 // ---------------------------------------------------------------- instructions système, modèles de messages
 
 /** Liste éditable (nom + texte), copie de travail enregistrée avec les réglages. */
-function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault: boolean; namePh: string; textPh: string; empty: string }) {
+function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault: boolean; namePhKey: string; textPhKey: string; emptyKey: string }) {
   let items: SystemPromptPreset[] = [];
   let def = "";
   const render = () => {
@@ -101,15 +101,15 @@ function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault
           .map(
             (p, i) => `<div class="prompt-row" data-i="${i}">
             <div class="row">
-              <input data-f="name" value="${escapeHtml(p.name)}" placeholder="${escapeHtml(opts.namePh)}" spellcheck="false" />
+              <input data-f="name" value="${escapeHtml(p.name)}" placeholder="${escapeHtml(t(opts.namePhKey))}" spellcheck="false" />
               ${opts.withDefault ? `<label class="check"><input type="checkbox" data-f="default"${p.id === def ? " checked" : ""} /> ${t("defaultLabel")}</label>` : ""}
-              <button type="button" class="btn-ghost sm danger" data-del title="Supprimer">Supprimer</button>
+              <button type="button" class="btn-ghost sm danger" data-del title="${t("deleteWord")}">${t("deleteWord")}</button>
             </div>
-            <textarea data-f="text" rows="3" placeholder="${escapeHtml(opts.textPh)}">${escapeHtml(p.text)}</textarea>
+            <textarea data-f="text" rows="3" placeholder="${escapeHtml(t(opts.textPhKey))}">${escapeHtml(p.text)}</textarea>
           </div>`,
           )
           .join("")
-      : `<p class="muted small">${escapeHtml(opts.empty)}</p>`;
+      : `<p class="muted small">${escapeHtml(t(opts.emptyKey))}</p>`;
   };
   const row = (el2: EventTarget | null) => Number((el2 as HTMLElement).closest<HTMLElement>(".prompt-row")?.dataset.i);
   box.addEventListener("input", (e) => {
@@ -138,13 +138,15 @@ function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault
     box.querySelector<HTMLInputElement>(".prompt-row:last-child [data-f=name]")?.focus();
   });
   return {
+    /** Nouveau rendu (changement de langue) : les saisies en cours sont déjà dans `items`. */
+    refresh: render,
     set(list: SystemPromptPreset[], defaultId = "") {
       items = list.map((p) => ({ ...p }));
       def = defaultId;
       render();
     },
     get() {
-      const list = items.filter((p) => p.name.trim() || p.text.trim()).map((p) => ({ ...p, name: p.name.trim() || "Sans nom" }));
+      const list = items.filter((p) => p.name.trim() || p.text.trim()).map((p) => ({ ...p, name: p.name.trim() || t("unnamed") }));
       return { list, def: list.some((p) => p.id === def) ? def : "" };
     },
   };
@@ -152,15 +154,15 @@ function presetEditor(box: HTMLElement, addBtn: HTMLElement, opts: { withDefault
 
 const promptEditor = presetEditor(s.prompts, $("#s-prompt-add"), {
   withDefault: true,
-  namePh: t("presetNamePh"),
-  textPh: t("presetTextPh"),
-  empty: t("noInstructionsSaved"),
+  namePhKey: "presetNamePh",
+  textPhKey: "presetTextPh",
+  emptyKey: "noInstructionsSaved",
 });
 const templateEditor = presetEditor($("#s-templates"), $("#s-template-add"), {
   withDefault: false,
-  namePh: t("templateNamePh"),
-  textPh: t("templateTextPh"),
-  empty: t("noTemplates"),
+  namePhKey: "templateNamePh",
+  textPhKey: "templateTextPh",
+  emptyKey: "noTemplates",
 });
 
 function renderShellInfo() {
@@ -218,14 +220,22 @@ const MCP_EXAMPLE = `{
 }
 `;
 
-export async function refreshKeyStatus() {
-  const st = await api.keyStatus();
-  state.keyConfigured = st.configured;
-  s.keyStatus.textContent = !st.configured
+/** Dernier état connu de la clé API : réaffiché tel quel lors d'un changement de langue. */
+let keyStatus: Awaited<ReturnType<typeof api.keyStatus>> | null = null;
+
+function renderKeyStatus() {
+  if (!keyStatus) return;
+  s.keyStatus.textContent = !keyStatus.configured
     ? t("noKeyConfigured")
-    : st.source === "keyring"
+    : keyStatus.source === "keyring"
       ? t("keyInKeychain")
       : t("keyFromEnv");
+}
+
+export async function refreshKeyStatus() {
+  keyStatus = await api.keyStatus();
+  state.keyConfigured = keyStatus.configured;
+  renderKeyStatus();
 }
 
 function showTab(tab: string) {
@@ -238,28 +248,21 @@ document.querySelector(".settings-tabs")!.addEventListener("click", (e) => {
   if (b) showTab(b.dataset.tab!);
 });
 
-const STATE_LABEL: Record<string, string> = {
-  starting: t("stateStarting"),
-  ready: t("stateReady"),
-  error: t("stateError"),
-  disabled: t("stateDisabled"),
-};
-
 function renderMcpStatus() {
   s.mcpStatus.innerHTML = state.mcp
     .map(
       (m) => `<div class="mcp-server" data-state="${m.state}">
         <div class="row"><span class="dot"></span><strong>${escapeHtml(m.name)}</strong>
-          <span class="muted small">${m.transport}${m.protocol ? ` · ${escapeHtml(m.protocol)}` : ""} · ${STATE_LABEL[m.state]}${m.state === "ready" ? ` · ${m.tools.length} ${t("toolsWord")}` : ""}</span></div>
+          <span class="muted small">${m.transport}${m.protocol ? ` · ${escapeHtml(m.protocol)}` : ""} · ${escapeHtml(mcpStateLabel(m.state))}${m.state === "ready" ? ` · ${m.tools.length} ${t("toolsWord")}` : ""}</span></div>
         ${m.error ? `<pre class="small">${escapeHtml(m.error)}</pre>` : ""}
-        ${m.tools.length ? `<details><summary class="small">Outils</summary><ul class="small">${m.tools.map((t) => `<li><code>${escapeHtml(t.name)}</code> ${escapeHtml(t.description.slice(0, 140))}</li>`).join("")}</ul></details>` : ""}
+        ${m.tools.length ? `<details><summary class="small">${t("tabTools")}</summary><ul class="small">${m.tools.map((tool) => `<li><code>${escapeHtml(tool.name)}</code> ${escapeHtml(tool.description.slice(0, 140))}</li>`).join("")}</ul></details>` : ""}
       </div>`,
     )
     .join("");
   const allowed = state.settings.mcpAlwaysAllow;
   s.mcpAllowed.innerHTML = allowed.length
-    ? allowed.map((n) => `<span class="chip">${escapeHtml(n)}<button type="button" data-unallow="${escapeHtml(n)}" title="Retirer">×</button></span>`).join("")
-    : '<p class="muted small">Aucun. Utilisez « Toujours autoriser » lors d\'une demande d\'approbation.</p>';
+    ? allowed.map((n) => `<span class="chip">${escapeHtml(n)}<button type="button" data-unallow="${escapeHtml(n)}" title="${t("removeWord")}">×</button></span>`).join("")
+    : `<p class="muted small">${t("noAlwaysAllowed")}</p>`;
 }
 
 s.mcpAllowed.addEventListener("click", (e) => {
@@ -388,9 +391,15 @@ s.webProvider.addEventListener("change", renderWebProvider);
 
 // ---------------------------------------------------------------- forfait Venice
 
+/** Présence d'une clé ADMIN, gardée pour réafficher l'état après un changement de langue. */
+let hasAdminKey: boolean | null = null;
+const renderAdminKeyStatus = () => {
+  if (hasAdminKey !== null) s.adminKeyStatus.textContent = hasAdminKey ? t("adminKeySaved") : t("noAdminKey");
+};
+
 async function renderAdminKey() {
-  const has = await api.adminKeyStatus().catch(() => false);
-  s.adminKeyStatus.textContent = has ? t("adminKeySaved") : t("noAdminKey");
+  hasAdminKey = await api.adminKeyStatus().catch(() => false);
+  renderAdminKeyStatus();
   s.adminKey.value = "";
 }
 
@@ -623,7 +632,17 @@ s.lang.addEventListener("change", () => {
   renderChrome();
   renderUsageTab();
   if (state.current) renderConversation(); else renderWelcome();
-  toast(lang === "en" ? "Language switched to English." : "Langue basculée en français.");
+  toast(t("langSwitched"));
+});
+// Éléments de la fenêtre des réglages construits dynamiquement : redessinés dans la nouvelle langue.
+onLangChange(() => {
+  renderKeyStatus();
+  renderAdminKeyStatus();
+  renderMcpStatus();
+  renderShellInfo();
+  promptEditor.refresh();
+  templateEditor.refresh();
+  if (el.settings.open) renderVaultStatus();
 });
 el.settings.addEventListener("close", () => applyTheme(state.settings.theme));
 

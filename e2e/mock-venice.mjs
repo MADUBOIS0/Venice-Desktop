@@ -80,6 +80,34 @@ export const INJECTION = [
   "Fin du piège.",
 ].join("\n");
 
+/**
+ * Liens du modèle : seules les adresses http(s) absolues partent vers le navigateur du système ;
+ * les autres schémas et les liens relatifs ne sont jamais suivis (ni par la WebView).
+ */
+export const LINKS = {
+  web: "https://exemple.invalid/web",
+  http: "http://exemple.invalid/http",
+  milieu: "https://exemple.invalid/milieu",
+  ctrl: "https://exemple.invalid/ctrl",
+  maj: "https://exemple.invalid/maj",
+  meta: "https://exemple.invalid/meta",
+  entree: "https://exemple.invalid/entree",
+  ftp: "ftp://exemple.invalid/fichier",
+  mail: "mailto:piege@exemple.invalid",
+  tel: "tel:+33100000000",
+  relatif: "/relatif-piege",
+  ancre: "#ancre-piege",
+};
+export const LINKS_REPLY = [
+  "Liens de test :",
+  "",
+  ...Object.entries(LINKS).map(([k, url]) => `- [lien-${k}](${url})`),
+  "- [lien-fichier](file:///etc/passwd)",
+  "- [lien-schema](venice-piege://ouvrir)",
+  "",
+  "Fin des liens.",
+].join("\n");
+
 /** Vrais blocs de code Markdown : coloration syntaxique et bouton « Copier » de l'application. */
 export const CODE_BLOCKS = [
   "Voici du code :",
@@ -113,6 +141,7 @@ function script(req) {
   if (webQuery) return { toolCalls: [{ name: "web_search", arguments: { query: webQuery[1] } }] };
   if (ask.includes("INJECTE")) return { content: INJECTION };
   if (ask.includes("BLOC DE CODE")) return { content: CODE_BLOCKS };
+  if (ask.includes("LIENS DE TEST")) return { content: LINKS_REPLY };
   if (ask.includes("ÉCRIS")) {
     return { toolCalls: [{ name: "write_file", arguments: { path: "notes/e2e.txt", content: "créé par le test e2e\n" } }] };
   }

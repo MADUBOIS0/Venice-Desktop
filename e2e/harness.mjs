@@ -15,13 +15,21 @@ const DRIVER_PORT = 4444;
  * Démarre l'application. `prepare(dirs)` peut écrire des fichiers avant le lancement
  * (dossiers de projet, workspaces.json…). `keepHome` : garder le vrai dossier personnel
  * (ssh lit ~/.ssh/known_hosts dans le dossier du compte, pas dans $HOME).
+ *
+ * Le navigateur du système est remplacé par un faux `xdg-open` (premier lanceur essayé par le
+ * greffon opener sous Linux) qui note chaque adresse reçue dans `dirs.opened`.
  */
 export async function launch(prepare = () => {}, { keepHome = false } = {}) {
   if (!existsSync(APP)) throw new Error(`Application introuvable : ${APP} (npx tauri build --debug --no-bundle)`);
   const root = mkdtempSync(join(tmpdir(), "venice-e2e-"));
   const mock = await startMock();
+  const bin = join(root, "bin");
+  const opened = join(root, "ouverts.log");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\n`, { mode: 0o755 });
   const env = {
     ...process.env,
+    PATH: `${bin}:${process.env.PATH ?? ""}`,
     HOME: keepHome ? process.env.HOME : join(root, "home"),
     XDG_CONFIG_HOME: join(root, "config"),
     XDG_DATA_HOME: join(root, "data"),
@@ -35,8 +43,11 @@ export async function launch(prepare = () => {}, { keepHome = false } = {}) {
     // Build de développement : sauvegarde chiffrée écrite/lue ici au lieu de la boîte de dialogue.
     VENICE_DESKTOP_E2E_FILE: join(root, "sauvegarde.vdbk"),
   };
-  const dirs = { root, config: join(env.XDG_CONFIG_HOME, ID), data: join(env.XDG_DATA_HOME, ID), backup: env.VENICE_DESKTOP_E2E_FILE };
+  const dirs = { root, opened, config: join(env.XDG_CONFIG_HOME, ID), data: join(env.XDG_DATA_HOME, ID), backup: env.VENICE_DESKTOP_E2E_FILE };
   for (const dir of [env.HOME, dirs.config, dirs.data]) mkdirSync(dir, { recursive: true });
+  // L'application relit le PATH d'un shell de connexion au démarrage (mcp::fix_path_env) :
+  // le faux lanceur y est remis en tête via le profil du dossier personnel de test.
+  if (!keepHome) writeFileSync(join(env.HOME, ".profile"), `export PATH='${bin}':"$PATH"\n`);
   writeFileSync(
     join(dirs.config, "settings.json"),
     JSON.stringify({

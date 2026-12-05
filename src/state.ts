@@ -4,6 +4,7 @@ import { systemPrompt, type Platform } from "./agent";
 import { parseRemote } from "./ssh-ui";
 import { findProject, projectChars } from "./projects-ui";
 import { autoModel } from "./ui";
+import { t } from "./i18n";
 
 export const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -214,10 +215,10 @@ export const state = {
 function platformFor(conv: Conversation): Platform {
   const r = conv.kind === "code" ? parseRemote(conv.workspace) : null;
   if (!r) return state.platform;
-  const label = r.host ? `${r.host.label} (${r.host.user ? `${r.host.user}@` : ""}${r.host.host})` : "serveur distant";
+  const label = r.host ? `${r.host.label} (${r.host.user ? `${r.host.user}@` : ""}${r.host.host})` : t("remoteServer");
   return {
-    os: r.host?.system || "Linux/Unix (distant)",
-    shell: "bash (ou sh) sur le serveur distant, via SSH",
+    os: r.host?.system || t("remoteOs"),
+    shell: t("remoteShell"),
     shellGuidance: "Use POSIX/bash syntax. Be careful: this may be a production server — never restart services, change system configuration or delete data unless explicitly asked.",
     remote: label,
   };
@@ -232,7 +233,7 @@ function projectFilesFor(conv: Conversation): string | undefined {
   const ctx = state.projectCtx.get(conv.id);
   if (ctx) return ctx.text;
   // Pas encore préparé (estimation du contexte) : un gros projet n'est jamais joint en entier.
-  return projectChars(p) > FULL_PROJECT_CHARS ? "(extraits pertinents sélectionnés à chaque question)" : undefined;
+  return projectChars(p) > FULL_PROJECT_CHARS ? t("projectPromptExcerpts") : undefined;
 }
 
 /** Invite système complète : consignes du dossier (AGENTS.md…) et projet inclus. */

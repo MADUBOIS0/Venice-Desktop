@@ -1,7 +1,9 @@
 // Interface bilingue : infobulle de consommation (tokens lus en cache), bascule FR ↔ EN en direct
-// depuis Réglages → Général, et captures d'écran des écrans principaux (e2e/artifacts, non suivi).
+// depuis Réglages → Général (y compris état de la clé, jauge du forfait et panneau Git), et
+// captures d'écran des écrans principaux (e2e/artifacts, non suivi).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { idle, launch, send, setValue, step as stepOf } from "./harness.mjs";
@@ -12,6 +14,9 @@ test("interface bilingue", async (t) => {
   const app = await launch(({ root, data }) => {
     const workspace = join(root, "projet");
     mkdirSync(workspace, { recursive: true });
+    // Dépôt git avec un fichier non suivi : panneau Git (« Tout indexer », codes d'état).
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    writeFileSync(join(workspace, "notes.txt"), "à indexer\n");
     writeFileSync(join(data, "workspaces.json"), JSON.stringify([workspace]));
   });
   const { d } = app;
@@ -36,8 +41,10 @@ test("interface bilingue", async (t) => {
     });
 
     await step("bascule FR → EN en direct", async () => {
+      await d.waitText("#plan-chip", "DIEM du jour");
       await openSettings();
       await shot("reglages-fr");
+      await d.waitText("#key-status", "Clé lue depuis la variable d'environnement");
       await setValue(d, "#s-lang", "en");
       await d.waitText("#toast", "Language switched to English.");
       const r = await d.exec(() => ({
@@ -45,11 +52,18 @@ test("interface bilingue", async (t) => {
         tab: document.querySelector('.settings-tabs [data-tab="general"]').textContent.trim(),
         newChat: document.querySelector("#new-chat-label").textContent,
         usage: document.querySelector("#usage-info").title,
+        key: document.querySelector("#key-status").textContent,
+        chip: document.querySelector("#plan-chip").textContent,
+        chipTitle: document.querySelector("#plan-chip").title,
       }));
       assert.equal(r.lang, "en");
       assert.equal(r.tab, "General");
       assert.equal(r.newChat, "New conversation");
       assert.ok(r.usage.includes("including 80 read from cache (reduced rate)"), r.usage);
+      // Éléments dynamiques hors du fil : état de la clé, jauge du forfait.
+      assert.equal(r.key, "✓ Key read from the VENICE_API_KEY environment variable.");
+      assert.ok(r.chip.includes("Daily DIEM") && r.chip.includes("7.5 left"), r.chip);
+      assert.ok(r.chipTitle.startsWith("Daily DIEM: "), r.chipTitle);
       await shot("reglages-en");
       await d.click("#settings-save");
       await d.waitFor(() => !document.querySelector("#settings").open, { message: "réglages enregistrés" });
@@ -76,6 +90,16 @@ test("interface bilingue", async (t) => {
       await d.click('.tool.pending [data-approve="deny"]');
       await idle(d);
       await d.waitFor(() => document.querySelector("#usage-info").title.includes("read from cache"), { message: "tokens en cache (EN)" });
+      // Panneau Git en anglais : boutons, codes d'état et infobulles des commandes.
+      await d.click("#git-btn");
+      await d.waitText("#git-body", "Stage all");
+      const git = await d.exec(() => ({
+        code: document.querySelector('#git-body .git-file[data-path="notes.txt"] .git-code')?.title,
+        fetch: document.querySelector('[data-git-sync="fetch"]').title,
+        push: document.querySelector('[data-git-sync="push"]').title,
+      }));
+      assert.deepEqual(git, { code: "new", fetch: "Fetch remote branches (git fetch --prune)", push: "Send commits to the remote branch (git push)" });
+      await shot("git-en");
     });
 
     await step("bascule EN → FR en direct", async () => {
@@ -87,9 +111,17 @@ test("interface bilingue", async (t) => {
         tab: document.querySelector('.settings-tabs [data-tab="general"]').textContent.trim(),
         newChat: document.querySelector("#new-chat-label").textContent,
         usage: document.querySelector("#usage-info").title,
+        key: document.querySelector("#key-status").textContent,
+        chip: document.querySelector("#plan-chip").textContent,
+        stageAll: document.querySelector('#git-body [data-git="stage-all"]')?.textContent,
+        code: document.querySelector('#git-body .git-file[data-path="notes.txt"] .git-code')?.title,
+        fetch: document.querySelector('[data-git-sync="fetch"]').title,
       }));
       assert.deepEqual([r.lang, r.tab, r.newChat], ["fr", "Général", "Nouvelle session de code"]);
       assert.ok(r.usage.includes("lus en cache"), r.usage);
+      assert.equal(r.key, "✓ Clé lue depuis la variable d'environnement VENICE_API_KEY.");
+      assert.ok(r.chip.includes("DIEM du jour") && r.chip.includes("7,5 restants"), r.chip);
+      assert.deepEqual([r.stageAll, r.code, r.fetch], ["Tout indexer", "nouveau", "Récupérer les branches distantes (git fetch --prune)"]);
       await d.click("#settings-save");
       await d.waitFor(() => !document.querySelector("#settings").open, { message: "réglages enregistrés" });
       await shot("code-fr");

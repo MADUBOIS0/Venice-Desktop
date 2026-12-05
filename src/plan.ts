@@ -3,7 +3,8 @@ import { api, type PlanUsage, type UsageAnalytics } from "./api";
 import { escapeHtml } from "./markdown";
 import { $, errMsg, state } from "./state";
 import { isVenice } from "./ui";
-import { locale, t } from "./i18n";
+import { locale, onLangChange, t } from "./i18n";
+import { fmtUsd } from "./usage";
 
 /** Actualisation automatique au plus toutes les 10 minutes (après un échange ou au démarrage). */
 const REFRESH_MS = 10 * 60 * 1000;
@@ -17,7 +18,7 @@ let inflight: Promise<PlanUsage | null> | null = null;
 const chip = $<HTMLButtonElement>("#plan-chip");
 
 const fmt = (n: number, digits = 2) => n.toLocaleString(locale(), { minimumFractionDigits: 0, maximumFractionDigits: digits });
-const usd = (n: number) => `${fmt(n)} $`;
+const usd = (n: number) => fmtUsd(n);
 const pct = (used: number, total: number) => Math.min(100, Math.max(0, Math.round((used / total) * 100)));
 
 /** « dans 5 h 12 » jusqu'à la prochaine réinitialisation. */
@@ -27,10 +28,11 @@ function untilReset(iso: string | null): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
   const h = Math.floor(ms / 3_600_000);
   const m = Math.floor((ms % 3_600_000) / 60_000);
-  return h ? `${h} h ${String(m).padStart(2, "0")}` : `${m} min`;
+  return h ? t("durationHM", { h, m: String(m).padStart(2, "0") }) : t("durationMin", { m });
 }
 
-const day = (iso: string) => new Date(iso).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
+const day = (iso: string) => new Date(iso).toLocaleDateString(locale(), { day: "numeric", month: "short" });
+const pctText = (n: number) => `${n.toLocaleString(locale())}${locale() === "fr-FR" ? " " : ""}%`;
 
 export const currentPlan = () => plan;
 
@@ -107,10 +109,13 @@ export function renderPlanChip() {
   if (!plan || !g) return;
   const blocked = plan.accessPermitted === false;
   chip.classList.toggle("blocked", blocked);
-  const short = g.used != null ? `${g.used} %` : g.detail.split(" · ")[0];
+  const short = g.used != null ? pctText(g.used) : g.detail.split(" · ")[0];
   chip.innerHTML = `<span class="plan-chip-line"><span>${escapeHtml(g.label)}</span><strong>${escapeHtml(blocked ? t("blockedWord") : short)}</strong></span>${bar(g.used)}`;
-  chip.title = [...gauges(plan).map((x) => `${x.label} : ${x.detail}`), blocked ? t("keyBlocked") : ""].filter(Boolean).join("\n");
+  chip.title = [...gauges(plan).map((x) => t("labelColon", { label: x.label, text: x.detail })), blocked ? t("keyBlocked") : ""].filter(Boolean).join("\n");
 }
+
+// Bascule FR ↔ EN : la jauge de la barre latérale suit la nouvelle langue.
+onLangChange(renderPlanChip);
 
 /** Détail du forfait (Réglages → Utilisation). */
 export async function renderPlanPanel(force = false) {
@@ -129,12 +134,12 @@ export async function renderPlanPanel(force = false) {
     return;
   }
   const rows = gauges(p).map(
-    (g) => `<div class="plan-row"><div class="plan-row-head"><span>${escapeHtml(g.label)}</span>${g.used != null ? `<strong>${g.used} %</strong>` : ""}</div>${bar(g.used)}<span class="muted small">${escapeHtml(g.detail)}</span></div>`,
+    (g) => `<div class="plan-row"><div class="plan-row-head"><span>${escapeHtml(g.label)}</span>${g.used != null ? `<strong>${pctText(g.used)}</strong>` : ""}</div>${bar(g.used)}<span class="muted small">${escapeHtml(g.detail)}</span></div>`,
   );
   const limits = p.rateLimits[state.selectedModel] ?? [];
   const info = [
     p.tier ? `${t("apiTier")} ${p.tier}` : "",
-    limits.length ? `${t("limitsOf")} ${state.selectedModel} : ${limits.map((l) => `${fmt(l.amount, 0)} ${l.type}`).join(" · ")}` : "",
+    limits.length ? t("labelColon", { label: `${t("limitsOf")} ${state.selectedModel}`, text: limits.map((l) => `${fmt(l.amount, 0)} ${l.type}`).join(" · ") }) : "",
     p.keyExpiration ? `${t("keyValidUntil")} ${day(p.keyExpiration)}` : "",
   ].filter(Boolean);
   box.innerHTML = rows.join("") + (info.length ? `<p class="muted small">${info.map(escapeHtml).join("<br>")}</p>` : "");
@@ -173,7 +178,7 @@ export async function renderAnalytics(lookback: string) {
   const days = a.byDate
     .map((d) => {
       const h = max ? Math.max(2, Math.round(((d.USD + d.DIEM) / max) * 100)) : 0;
-      const tip = `${d.date} : ${usd(d.USD)}${d.DIEM ? ` + ${fmt(d.DIEM)} DIEM` : ""}`;
+      const tip = t("labelColon", { label: d.date, text: `${usd(d.USD)}${d.DIEM ? ` + ${fmt(d.DIEM)} DIEM` : ""}` });
       return `<span class="an-day" title="${escapeHtml(tip)}"><span style="height:${d.USD + d.DIEM ? h : 0}%"></span></span>`;
     })
     .join("");

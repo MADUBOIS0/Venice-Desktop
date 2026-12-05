@@ -29,14 +29,81 @@ $("#plan-chip").addEventListener("click", () => openSettings("usage"));
 $("#new-chat").addEventListener("click", newChat);
 $("#toggle-sidebar").addEventListener("click", () => el.app.classList.toggle("sidebar-hidden"));
 
-// Liens : toujours dans le navigateur du système, jamais dans la WebView.
-document.addEventListener("click", (e) => {
-  const a = (e.target as HTMLElement).closest("a");
-  if (!a) return;
-  e.preventDefault();
-  const href = a.getAttribute("href") ?? "";
-  if (/^(https?:|mailto:)/i.test(href)) openUrl(href).catch((err) => toast(errMsg(err), true));
-});
+// ---------------------------------------------------------------- liens
+// Liens (réponses du modèle, sources, liens de l'application) : jamais suivis par la WebView
+// (ni navigation, ni nouvelle fenêtre). Seules les adresses http(s) absolues sont confiées au
+// navigateur du système ; file:, javascript:, mailto:, data:, schémas personnalisés et liens
+// relatifs sont ignorés. Écouteurs en phase de capture : aucun autre gestionnaire ne peut
+// empêcher le blocage (stopPropagation).
+
+/** Ouvre une adresse http(s) absolue dans le navigateur du système ; ignore tout le reste. */
+function openExternal(href: string | URL | undefined | null) {
+  let url: URL;
+  try {
+    url = new URL(String(href ?? ""));
+  } catch {
+    return;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+  openUrl(url.href).catch((err) => toast(errMsg(err), true));
+}
+
+/** Lien (ou zone cliquable d'image) visé par l'événement. */
+const linkOf = (e: Event) => (e.target instanceof Element ? e.target.closest<HTMLAnchorElement | HTMLAreaElement>("a, area") : null);
+
+// Clic principal, Ctrl/Maj/Méta + clic et Entrée sur un lien focalisé (clic synthétique). Un
+// « click » d'un autre bouton (anciennes WebView) est seulement bloqué : le clic du milieu est
+// ouvert par « auxclick », sans double ouverture.
+window.addEventListener(
+  "click",
+  (e) => {
+    const a = linkOf(e);
+    if (!a) return;
+    e.preventDefault();
+    if (e.button === 0) openExternal(a.getAttribute("href"));
+  },
+  true,
+);
+// Clic du milieu (auxclick) : même ouverture contrôlée ; autres boutons (droit…) : bloqués.
+window.addEventListener(
+  "auxclick",
+  (e) => {
+    const a = linkOf(e);
+    if (!a) return;
+    e.preventDefault();
+    if (e.button === 1) openExternal(a.getAttribute("href"));
+  },
+  true,
+);
+// Bouton du milieu enfoncé sur un lien : ni défilement automatique ni collage.
+window.addEventListener(
+  "mousedown",
+  (e) => {
+    if (e.button === 1 && linkOf(e)) e.preventDefault();
+  },
+  true,
+);
+// Menu contextuel natif sur un lien (« Ouvrir le lien », « … dans une nouvelle fenêtre ») : supprimé.
+window.addEventListener(
+  "contextmenu",
+  (e) => {
+    if (linkOf(e)) e.preventDefault();
+  },
+  true,
+);
+// Glisser un lien : refusé (un dépôt dans la WebView la ferait naviguer).
+window.addEventListener(
+  "dragstart",
+  (e) => {
+    if (linkOf(e)) e.preventDefault();
+  },
+  true,
+);
+// Aucune nouvelle fenêtre de WebView : window.open passe par la même ouverture contrôlée.
+window.open = ((url?: string | URL) => {
+  openExternal(url);
+  return null;
+}) as typeof window.open;
 
 window.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;

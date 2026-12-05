@@ -117,18 +117,18 @@ async function addFiles(list: Iterable<File>) {
         continue;
       }
       if (file.size > MAX_TEXT_FILE) {
-        toast(`${file.name} : ${t("tooLargeKo")} ${MAX_TEXT_FILE / 1024} ${t("ko")}`, true);
+        toast(t("labelColon", { label: file.name, text: `${t("tooLargeKo")} ${MAX_TEXT_FILE / 1024} ${t("ko")}` }), true);
         continue;
       }
       const buf = new Uint8Array(await file.arrayBuffer());
       if (buf.subarray(0, 8000).includes(0)) {
-        toast(`${file.name} : ${t("unsupportedFormatFull")}`, true);
+        toast(t("labelColon", { label: file.name, text: t("unsupportedFormatFull") }), true);
         continue;
       }
       state.pending.files.push({ name: file.name, text: new TextDecoder().decode(buf) });
       renderAttachments();
     } catch (e) {
-      toast(`${file.name} : ${errMsg(e)}`, true);
+      toast(t("labelColon", { label: file.name, text: errMsg(e) }), true);
     }
   }
   el.input.focus();

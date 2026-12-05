@@ -8,9 +8,26 @@ let lang: Lang = "fr";
 
 export const currentLang = () => lang;
 
+const langListeners: (() => void)[] = [];
+
+/**
+ * Rappel après chaque changement de langue : les éléments dynamiques hors du fil (jauge du
+ * forfait, puce git, état de la clé…) se redessinent dans la nouvelle langue.
+ */
+export function onLangChange(fn: () => void) {
+  langListeners.push(fn);
+}
+
 export function setLang(l: Lang) {
   lang = l;
   document.documentElement.lang = l;
+  for (const fn of langListeners) {
+    try {
+      fn();
+    } catch (e) {
+      console.error(e);
+    }
+  }
 }
 
 /** Locale BCP 47 pour les dates, nombres, etc. */
@@ -156,6 +173,8 @@ const DICT: Record<string, Entry> = {
   loadingMedia: { fr: "Chargement du média…", en: "Loading media…" },
   saveWord: { fr: "Enregistrer", en: "Save" },
   storedOnDevice: { fr: "stocké sur cet appareil", en: "stored on this device" },
+  megabytes: { fr: "{n} Mo", en: "{n} MB" },
+  kilobytes: { fr: "{n} Ko", en: "{n} KB" },
   mediaUnreadable: { fr: "Média illisible :", en: "Unreadable media:" },
   keepThisAnswer: { fr: "Garder cette réponse", en: "Keep this answer" },
   continueWithAnswer: { fr: "Continuer la conversation avec cette réponse", en: "Continue the conversation with this answer" },
@@ -221,6 +240,8 @@ const DICT: Record<string, Entry> = {
   failedWord: { fr: "Échec :", en: "Failed:" },
   errorInterrupted: { fr: "Interrompu par une erreur :", en: "Interrupted by an error:" },
   unknown: { fr: "inconnue", en: "unknown" },
+  /** Libellé suivi d'un détail (typographie française : espace avant les deux-points). */
+  labelColon: { fr: "{label} : {text}", en: "{label}: {text}" },
   savingFailed: { fr: "Sauvegarde impossible :", en: "Unable to save:" },
   chooseWorkdirFirst: { fr: "Choisissez d'abord le dossier de travail : local ou serveur SSH.", en: "First choose the working folder: local or SSH server." },
   videoAttachMax: { fr: "Vidéo : joignez au plus une image de départ, sans autre fichier.", en: "Video: attach at most one starting image, and no other file." },
@@ -380,6 +401,10 @@ const DICT: Record<string, Entry> = {
   fetchWord: { fr: "Récupérer", en: "Fetch" },
   pullWord: { fr: "Tirer", en: "Pull" },
   pushWord: { fr: "Pousser", en: "Push" },
+  gitFetchTitle: { fr: "Récupérer les branches distantes (git fetch --prune)", en: "Fetch remote branches (git fetch --prune)" },
+  gitPullTitle: { fr: "Intégrer la branche distante, en avance rapide uniquement (git pull --ff-only)", en: "Integrate the remote branch, fast-forward only (git pull --ff-only)" },
+  gitPushTitle: { fr: "Envoyer les commits vers la branche distante (git push)", en: "Send commits to the remote branch (git push)" },
+  diffTruncated: { fr: "[… diff tronqué]", en: "[… diff truncated]" },
   commitMessagePlaceholder: { fr: "Message de commit", en: "Commit message" },
   generateCommit: { fr: "Rédiger le message à partir du diff indexé", en: "Write the message from the staged diff" },
   generateBtn: { fr: "✨ Générer", en: "✨ Generate" },
@@ -466,7 +491,9 @@ const DICT: Record<string, Entry> = {
   // ---------------------------------------------------------------- projets
   noProject: { fr: "Sans projet", en: "No project" },
   projectDialogTitle: { fr: "Nouveau projet", en: "New project" },
-  projectDialogTitleNamed: { fr: "Projet «", en: "Project “" },
+  projectDialogNamed: { fr: "Projet « {name} »", en: "Project “{name}”" },
+  charsCount: { fr: "{n} car.", en: "{n} chars" },
+  kCharsCount: { fr: "{n} k car.", en: "{n}k chars" },
   nameWord: { fr: "Nom", en: "Name" },
   projectNamePlaceholder: { fr: "Ex. : Thèse, Client Dupont, Homelab…", en: "E.g.: Thesis, Client Smith, Homelab…" },
   projectWorkspaceLabel: { fr: "Dossier de travail (agent de code)", en: "Working folder (code agent)" },
@@ -567,6 +594,8 @@ const DICT: Record<string, Entry> = {
   diemOfDay: { fr: "DIEM du jour", en: "Daily DIEM" },
   usedOf: { fr: "utilisés sur", en: "used of" },
   resetIn: { fr: "réinitialisation dans", en: "reset in" },
+  durationHM: { fr: "{h} h {m}", en: "{h}h {m}m" },
+  durationMin: { fr: "{m} min", en: "{m} min" },
   remaining: { fr: "restants", en: "left" },
   planCredits: { fr: "Crédits du forfait", en: "Plan credits" },
   usedSince: { fr: "utilisés depuis le", en: "used since" },
@@ -699,6 +728,8 @@ const DICT: Record<string, Entry> = {
   italian: { fr: "Italien", en: "Italian" },
   portuguese: { fr: "Portugais", en: "Portuguese" },
   dutch: { fr: "Néerlandais", en: "Dutch" },
+  sttParakeet: { fr: "Parakeet v3 (rapide, 25 langues européennes)", en: "Parakeet v3 (fast, 25 European languages)" },
+  sttWhisper: { fr: "Whisper large v3 (langue et vocabulaire configurables)", en: "Whisper large v3 (configurable language and vocabulary)" },
   vocabulary: { fr: "Vocabulaire à reconnaître (Whisper ou serveur personnalisé)", en: "Vocabulary to recognize (Whisper or custom server)" },
   vocabularyPh: { fr: "Ex. : Proxmox, fail2ban, ZFS, Nextcloud", en: "E.g.: Proxmox, fail2ban, ZFS, Nextcloud" },
   sttTimestamps: { fr: "Horodater les transcriptions de fichiers audio et vidéo joints ([mm:ss])", en: "Timestamp transcriptions of attached audio and video files ([mm:ss])" },
@@ -708,6 +739,10 @@ const DICT: Record<string, Entry> = {
   ttsLegend: { fr: "Lecture à voix haute", en: "Read aloud" },
   voice: { fr: "Voix", en: "Voice" },
   speed: { fr: "Vitesse", en: "Speed" },
+  voiceKokoroFr: { fr: "Kokoro : française", en: "Kokoro: French (female)" },
+  voiceKokoroUsF: { fr: "Kokoro : anglaise (US)", en: "Kokoro: US English (female)" },
+  voiceKokoroUsM: { fr: "Kokoro : anglais (US), voix masculine", en: "Kokoro: US English (male)" },
+  voiceKokoroUk: { fr: "Kokoro : anglaise (UK)", en: "Kokoro: UK English (female)" },
   cloneName: { fr: "Nom de la voix à cloner", en: "Name of the voice to clone" },
   chooseSample: { fr: "Choisir l'échantillon…", en: "Choose the sample…" },
   cloneDesc: { fr: "Clonage : un échantillon de 10 à 30 s d'une voix claire, avec l'accord de la personne. L'échantillon est envoyé à Venice et à son fournisseur (Resemble AI).", en: "Cloning: a 10 to 30 s sample of a clear voice, with the person's consent. The sample is sent to Venice and its provider (Resemble AI)." },
@@ -734,7 +769,7 @@ const DICT: Record<string, Entry> = {
   autoContinue: { fr: "Relancer l'agent s'il s'arrête en annonçant une action sans l'exécuter (2 fois max par tâche)", en: "Restart the agent if it stops announcing an action without executing it (max 2 times per task)" },
   agentSandbox: { fr: "L'agent ne peut lire et écrire que dans le dossier de projet choisi. Les commandes s'exécutent avec vos droits : en mode « Tout demander » ou « Modifs auto », chacune doit être approuvée ; en mode Autonome, aucune. Le mode se change à tout moment pour la session en cours (menu en haut).", en: "The agent can only read and write in the chosen project folder. Commands run with your permissions: in “Ask every time” or “Auto edits” mode, each must be approved; in Autonomous mode, none. The mode can be changed at any time for the current session (menu at the top)." },
   allowedWorkspaces: { fr: "Dossiers de projet autorisés", en: "Allowed project folders" },
-  usageNote: { fr: "Tokens exacts renvoyés par l'API ; coûts estimés d'après les tarifs publiés dans la liste des modèles de Venice (ou vos tarifs personnalisés). Votre relevé fait foi : venice.ai.", en: "Exact tokens returned by the API; estimated costs based on the rates published in the Venice model list (or your custom rates). Your statement is authoritative: venice.ai." },
+  usageNote: { fr: "Tokens exacts renvoyés par l'API ; coûts estimés d'après les tarifs publiés dans la liste des modèles de Venice (ou vos tarifs personnalisés). Votre relevé fait foi :", en: "Exact tokens returned by the API; estimated costs based on the rates published in the Venice model list (or your custom rates). Your statement is authoritative:" },
   venicePlan: { fr: "Forfait Venice", en: "Venice plan" },
   balanceAlert: { fr: "Alerte si le solde descend sous ($)", en: "Alert when the balance drops below ($)" },
   monthlyBudget: { fr: "Budget mensuel estimé ($)", en: "Estimated monthly budget ($)" },
@@ -756,6 +791,10 @@ const DICT: Record<string, Entry> = {
   webPromptDate: { fr: "Date du jour :", en: "Today's date:" },
   projectPromptIntro: { fr: "Cette conversation fait partie du projet « {name} ».", en: "This conversation is part of the “{name}” project." },
   projectPromptInstructions: { fr: "Consignes du projet :", en: "Project instructions:" },
+  projectPromptExcerpts: { fr: "(extraits pertinents sélectionnés à chaque question)", en: "(relevant excerpts selected for each question)" },
+  remoteServer: { fr: "serveur distant", en: "remote server" },
+  remoteOs: { fr: "Linux/Unix (distant)", en: "Linux/Unix (remote)" },
+  remoteShell: { fr: "bash (ou sh) sur le serveur distant, via SSH", en: "bash (or sh) on the remote server, over SSH" },
   projectPromptFiles: { fr: "Fichiers de référence du projet (base de connaissances : appuie-toi dessus et cite le nom du fichier quand tu t'en sers) :", en: "Project reference files (knowledge base: rely on them and cite the file name when you use them):" },
   initAgentsPrompt: { fr: "Analyse ce projet (structure, langages, outils de build, tests, conventions) puis crée à la racine un fichier AGENTS.md concis destiné aux agents de code : présentation en quelques lignes, commandes pour installer, compiler, lancer les tests et le linter, conventions de code et d'architecture à respecter, pièges connus. N'invente rien : uniquement ce que tu as vérifié dans le dépôt.", en: "Analyze this project (structure, languages, build tools, tests, conventions) then create a concise AGENTS.md file at the root for code agents: a short overview, commands to install, build, run tests and the linter, code and architecture conventions to follow, known pitfalls. Do not invent anything: only what you verified in the repository." },
   compactPrompt: { fr: "Le contexte de cette conversation devient trop long. Rédige un résumé complet qui permettra de reprendre le travail sans l'historique : objectif de l'utilisateur et contraintes exprimées, décisions prises, fichiers lus et modifiés (chemins exacts) avec la nature des changements, commandes lancées et leurs résultats importants, état actuel, problèmes en suspens et prochaines étapes. Sois factuel et précis, en Markdown, sans appeler d'outil.", en: "This conversation's context is getting too long. Write a complete summary that allows resuming the work without the history: the user's goal and expressed constraints, decisions made, files read and modified (exact paths) with the nature of the changes, commands run and their important results, current state, open issues and next steps. Be factual and precise, in Markdown, without calling any tool." },
@@ -817,6 +856,7 @@ const DICT: Record<string, Entry> = {
   shellAdvice: { fr: "Conseil : installez Git pour Windows pour que l'agent dispose de bash, la syntaxe que les modèles maîtrisent le mieux.", en: "Tip: install Git for Windows so the agent gets bash, the syntax models know best." },
   pricesFormatError: { fr: "Tarifs, ligne {n} : format attendu « préfixe = entrée / sortie »", en: "Rates, line {n}: expected format “prefix = input / output”" },
   usageTotalEst: { fr: "Total estimé :", en: "Estimated total:" },
+  langSwitched: { fr: "Langue basculée en français.", en: "Language switched to English." },
   noKeyConfigured: { fr: "Aucune clé configurée.", en: "No key configured." },
   keyInKeychain: { fr: "✓ Clé enregistrée dans le trousseau du système.", en: "✓ Key stored in the system keychain." },
   keyFromEnv: { fr: "✓ Clé lue depuis la variable d'environnement VENICE_API_KEY.", en: "✓ Key read from the VENICE_API_KEY environment variable." },

@@ -78,6 +78,53 @@ export class Driver {
     await this.exec((sel) => document.querySelector(sel)?.scrollIntoView({ block: "center" }), css);
   }
 
+  /**
+   * Clic réel (W3C Actions) sur l'élément : `button` 0 = principal, 1 = milieu, 2 = droit ;
+   * `keys` : touches maintenues pendant le clic (ex. "" pour Ctrl).
+   */
+  async pointerClick(css, { button = 0, keys = [] } = {}) {
+    await this.reveal(css);
+    const origin = { [ELEMENT]: await this.find(css) };
+    const pointer = [
+      { type: "pointerMove", origin, x: 0, y: 0, duration: 0 },
+      { type: "pointerDown", button },
+      { type: "pointerUp", button },
+    ];
+    const pause = (n) => Array.from({ length: n }, () => ({ type: "pause", duration: 0 }));
+    const actions = [
+      {
+        type: "pointer",
+        id: "souris",
+        parameters: { pointerType: "mouse" },
+        actions: [...pause(keys.length), ...pointer, ...pause(keys.length)],
+      },
+    ];
+    if (keys.length) {
+      actions.push({
+        type: "key",
+        id: "clavier",
+        actions: [
+          ...keys.map((value) => ({ type: "keyDown", value })),
+          ...pause(pointer.length),
+          ...keys.map((value) => ({ type: "keyUp", value })),
+        ],
+      });
+    }
+    await this.cmd("POST", "/actions", { actions });
+    await this.cmd("DELETE", "/actions").catch(() => {});
+  }
+
+  /** Touches envoyées à l'élément actif (W3C Actions). */
+  async pressKeys(...keys) {
+    const actions = [...keys.map((value) => ({ type: "keyDown", value })), ...[...keys].reverse().map((value) => ({ type: "keyUp", value }))];
+    await this.cmd("POST", "/actions", { actions: [{ type: "key", id: "clavier", actions }] });
+  }
+
+  /** Identifiants des fenêtres (WebView) ouvertes. */
+  windowHandles() {
+    return this.cmd("GET", "/window/handles");
+  }
+
   /** Texte visible de la page (ou d'un élément). */
   text(css = "body") {
     return this.exec((sel) => document.querySelector(sel)?.innerText ?? "", css);

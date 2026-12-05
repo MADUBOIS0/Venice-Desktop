@@ -6,12 +6,12 @@ import { openSshDialog, parseRemote, workspaceLabel } from "./ssh-ui";
 import { scheduleGitRefresh, toggleGitPanel } from "./git-ui";
 import { findProject, projectList } from "./projects-ui";
 import { el, errMsg, opts, state, type Draft } from "./state";
-import { autoModel, copy, fillTopModelSelect, icons, isVenice, toast, visibleModels } from "./ui";
+import { autoModel, copy, fillTopModelSelect, icons, isVenice, mcpStateLabel, toast, visibleModels } from "./ui";
 import { openCharacterDialog } from "./characters-ui";
 import { newChat, projectOptions } from "./sidebar";
 import { renderConversation, renderWelcome } from "./thread";
 import { renderActivity, renderUsage, saveCurrent } from "./run";
-import { t } from "./i18n";
+import { locale, t } from "./i18n";
 
 // ---------------------------------------------------------------- options de la conversation
 
@@ -46,7 +46,7 @@ export function renderChrome() {
   const projects = projectList();
   el.convProject.hidden = projects.length === 0;
   if (projects.length) {
-    el.convProject.innerHTML = projectOptions("Sans projet");
+    el.convProject.innerHTML = projectOptions(t("noProject"));
     el.convProject.value = o.projectId && findProject(o.projectId) ? o.projectId : "";
     el.convProject.classList.toggle("on", !!el.convProject.value);
   }
@@ -83,7 +83,9 @@ export function renderChrome() {
   el.sysToggle.hidden = o.kind !== "code";
   el.sysToggle.classList.toggle("on", o.systemAccess);
   el.mcpToggle.querySelector("span")!.textContent = `MCP ${mcpToolCount()}`;
-  el.mcpToggle.title = state.mcp.map((s) => `${s.name} : ${s.state === "ready" ? `${s.tools.length} ${t("toolsWord")}` : s.state}`).join("\n");
+  el.mcpToggle.title = state.mcp
+    .map((s) => t("labelColon", { label: s.name, text: s.state === "ready" ? `${s.tools.length} ${t("toolsWord")}` : mcpStateLabel(s.state) }))
+    .join("\n");
   el.input.placeholder =
     o.kind === "code"
       ? t("codeInputPlaceholder")
@@ -145,15 +147,17 @@ el.promptSelect.addEventListener("change", () => {
   setOpt("promptId", id);
 });
 
-const EFFORT_LABEL: Record<string, string> = {
-  none: t("effortNone"),
-  minimal: t("effortMinimal"),
-  low: t("effortLow"),
-  medium: t("effortMedium"),
-  high: t("effortHigh"),
-  xhigh: t("effortXhigh"),
-  max: t("effortMax"),
+/** Niveau d'effort de raisonnement, traduit au moment du rendu (et non au chargement du module). */
+const EFFORT_KEY: Record<string, string> = {
+  none: "effortNone",
+  minimal: "effortMinimal",
+  low: "effortLow",
+  medium: "effortMedium",
+  high: "effortHigh",
+  xhigh: "effortXhigh",
+  max: "effortMax",
 };
+const effortLabel = (e: string) => (EFFORT_KEY[e] ? t(EFFORT_KEY[e]) : e);
 
 /** Effort de raisonnement, pour les modèles qui réfléchissent. */
 function renderEffortSelect(effort: string) {
@@ -161,10 +165,10 @@ function renderEffortSelect(effort: string) {
   el.effortSelect.hidden = !m || (!m.reasoning && !m.reasoningEfforts.length);
   if (el.effortSelect.hidden || !m) return;
   const levels = m.reasoningEfforts.filter((e) => e !== "none");
-  const def = m.defaultEffort ? ` (${EFFORT_LABEL[m.defaultEffort] ?? m.defaultEffort})` : "";
+  const def = m.defaultEffort ? ` (${escapeHtml(effortLabel(m.defaultEffort))})` : "";
   el.effortSelect.innerHTML =
     `<option value="">${t("reasoningDefault")}${def}</option>` +
-    levels.map((l) => `<option value="${escapeHtml(l)}">${t("reasoningWord")} ${escapeHtml(EFFORT_LABEL[l] ?? l)}</option>`).join("") +
+    levels.map((l) => `<option value="${escapeHtml(l)}">${t("reasoningWord")} ${escapeHtml(effortLabel(l))}</option>`).join("") +
     `<option value="off">${t("reasoningOff")}</option>`;
   el.effortSelect.value = levels.includes(effort) || effort === "off" ? effort : "";
   el.effortSelect.classList.toggle("on", !!el.effortSelect.value);
@@ -309,7 +313,12 @@ function renderInstrChip(ws: string | undefined) {
   el.instrChip.title =
     t("projectInstrTitle") +
     "\n" +
-    files.map((f) => `• ${f.name} (${(f.content.length / 1024).toFixed(1)} Ko${f.truncated ? `, ${t("truncatedWord")}` : ""})`).join("\n") +
+    files
+      .map((f) => {
+        const kb = (f.content.length / 1024).toLocaleString(locale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+        return `• ${f.name} (${t("kilobytes", { n: kb })}${f.truncated ? `, ${t("truncatedWord")}` : ""})`;
+      })
+      .join("\n") +
     (parseRemote(ws) ? "" : `\n${t("clickToShowFile")}`);
 }
 
@@ -340,7 +349,7 @@ function renderWsPicker() {
   if (!show) return toggleWsMenu(false);
   const ws = state.draft.workspace;
   const l = ws ? workspaceLabel(ws) : null;
-  el.wsPicker.querySelector("span")!.textContent = l ? l.name : "Choisir un dossier";
+  el.wsPicker.querySelector("span")!.textContent = l ? l.name : t("chooseFolder");
   el.wsPicker.classList.toggle("on", !!ws);
   el.wsPicker.classList.toggle("remote", !!l?.remote);
   el.wsPicker.title = l ? `${l.detail}\n${t("clickToChangeFolder")}` : t("chooseFolderTitle");

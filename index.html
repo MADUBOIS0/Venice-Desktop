@@ -156,9 +156,9 @@
             <button type="button" class="icon-btn sm" id="git-close" data-i18n-title="closeWord">×</button>
           </header>
           <div class="git-sync">
-            <button type="button" class="btn-ghost sm" data-git-sync="fetch" data-i18n-title="git fetch --prune"><span data-i18n="fetchWord">Récupérer</span></button>
-            <button type="button" class="btn-ghost sm" data-git-sync="pull" data-i18n-title="git pull --ff-only"><span data-i18n="pullWord">Tirer</span> <span id="git-behind"></span></button>
-            <button type="button" class="btn-ghost sm" data-git-sync="push" data-i18n-title="git push"><span data-i18n="pushWord">Pousser</span> <span id="git-ahead"></span></button>
+            <button type="button" class="btn-ghost sm" data-git-sync="fetch" data-i18n-title="gitFetchTitle"><span data-i18n="fetchWord">Récupérer</span></button>
+            <button type="button" class="btn-ghost sm" data-git-sync="pull" data-i18n-title="gitPullTitle"><span data-i18n="pullWord">Tirer</span> <span id="git-behind"></span></button>
+            <button type="button" class="btn-ghost sm" data-git-sync="push" data-i18n-title="gitPushTitle"><span data-i18n="pushWord">Pousser</span> <span id="git-ahead"></span></button>
             <span id="git-upstream" class="muted small"></span>
           </div>
           <div id="git-body"></div>
@@ -385,8 +385,8 @@
               <label><span data-i18n="transcriptionModel">Modèle de transcription</span>
                 <input id="s-stt-model" list="stt-models" placeholder="nvidia/parakeet-tdt-0.6b-v3" spellcheck="false" />
                 <datalist id="stt-models">
-                  <option value="nvidia/parakeet-tdt-0.6b-v3">Parakeet v3 (rapide, 25 langues européennes)</option>
-                  <option value="openai/whisper-large-v3">Whisper large v3 (langue et vocabulaire configurables)</option>
+                  <option value="nvidia/parakeet-tdt-0.6b-v3" data-i18n="sttParakeet">Parakeet v3 (rapide, 25 langues européennes)</option>
+                  <option value="openai/whisper-large-v3" data-i18n="sttWhisper">Whisper large v3 (langue et vocabulaire configurables)</option>
                   <option value="fal-ai/wizper">Wizper</option>
                   <option value="elevenlabs/scribe-v2">ElevenLabs Scribe v2</option>
                 </datalist>
@@ -429,10 +429,10 @@
               <label><span data-i18n="voice">Voix</span>
                 <input id="s-tts-voice" list="tts-voices" placeholder="ff_siwis" spellcheck="false" />
                 <datalist id="tts-voices">
-                  <option value="ff_siwis">Kokoro : française</option>
-                  <option value="af_sky">Kokoro : anglaise (US)</option>
-                  <option value="am_adam">Kokoro : anglais (US), masculine</option>
-                  <option value="bf_emma">Kokoro : anglaise (UK)</option>
+                  <option value="ff_siwis" data-i18n="voiceKokoroFr">Kokoro : française</option>
+                  <option value="af_sky" data-i18n="voiceKokoroUsF">Kokoro : anglaise (US)</option>
+                  <option value="am_adam" data-i18n="voiceKokoroUsM">Kokoro : anglais (US), voix masculine</option>
+                  <option value="bf_emma" data-i18n="voiceKokoroUk">Kokoro : anglaise (UK)</option>
                 </datalist>
               </label>
             </div>
@@ -523,7 +523,7 @@
               <span class="muted small" id="usage-total"></span>
             </div>
             <div id="usage-table"></div>
-            <p class="muted small" data-i18n="usageNote">Tokens exacts renvoyés par l'API ; coûts <strong>estimés</strong> d'après les tarifs publiés dans la liste des modèles de Venice (ou vos tarifs personnalisés). Votre relevé fait foi : <a href="https://venice.ai/settings/api" data-external>venice.ai</a>.</p>
+            <p class="muted small"><span data-i18n="usageNote">Tokens exacts renvoyés par l'API ; coûts estimés d'après les tarifs publiés dans la liste des modèles de Venice (ou vos tarifs personnalisés). Votre relevé fait foi :</span> <a href="https://venice.ai/settings/api" data-external>venice.ai</a>.</p>
           </fieldset>
           <fieldset>
             <legend data-i18n="venicePlan">Forfait Venice</legend>
@@ -712,7 +712,7 @@
       </div>
     </dialog>
 
-    <dialog id="lightbox" aria-label="Image">
+    <dialog id="lightbox" aria-label="Image" data-i18n-aria="image">
       <div class="lb-stage" id="lb-stage"><img id="lb-img" alt="image" draggable="false" /></div>
       <form class="lb-edit" id="lb-edit" hidden>
         <input id="lb-edit-input" data-i18n-placeholder="editPromptPlaceholder" autocomplete="off" />

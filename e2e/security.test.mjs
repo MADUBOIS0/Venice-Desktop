@@ -1,7 +1,8 @@
 // Tests de bout en bout des correctifs de sécurité de l'interface : désinfection du Markdown
 // produit par le modèle, images limitées aux data URL raster, approbation de fetch_url et de
 // web_search en mode Code, approbation revérifiée par le backend, commandes suspectes affichées en
-// entier, mode d'approbation par défaut prudent.
+// entier, mode d'approbation par défaut prudent, liens du modèle ouverts uniquement dans le
+// navigateur du système (http/https, quel que soit le geste).
 //
 //   npx tauri build --debug --no-bundle
 //   xvfb-run -a node --test e2e/security.test.mjs
@@ -9,7 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CODE_BLOCKS, PIXEL, SUSPECT_COMMANDS, requests } from "./mock-venice.mjs";
+import { CODE_BLOCKS, LINKS, PIXEL, SUSPECT_COMMANDS, requests } from "./mock-venice.mjs";
 import { idle, launch, send, setValue, step as stepOf } from "./harness.mjs";
 
 const PNG = `data:image/png;base64,${PIXEL}`;
@@ -291,6 +292,90 @@ test("sécurité de l'interface (réglages neufs)", async (t) => {
       const expected = CODE_BLOCKS.split("```python\n")[1].split("\n```")[0];
       if (!String(clip).startsWith("ERREUR")) assert.equal(clip, expected);
       else t.diagnostic(`presse-papiers illisible depuis la page (${clip}) : bouton « Copié » vérifié`);
+    });
+
+    await step("liens du modèle : clic du milieu, clics modifiés, Entrée, glisser, window.open", async () => {
+      await d.click("#new-chat");
+      await send(d, "LIENS DE TEST");
+      await d.waitText("#messages", "Fin des liens.");
+      await idle(d);
+      const opened = () => (existsSync(app.dirs.opened) ? readFileSync(app.dirs.opened, "utf8").split("\n").filter(Boolean) : []);
+      const waitOpened = async (url) => {
+        const end = Date.now() + 10000;
+        while (Date.now() < end) {
+          if (opened().includes(url)) return;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        assert.fail(`adresse non confiée au navigateur du système : ${url} (reçues : ${opened().join(", ")})`);
+      };
+      const link = (name) => `.msg.assistant:last-child .md a[data-lien="${name}"]`;
+      // Repères : les liens sont désignés par leur texte (certains n'ont plus de href).
+      const before = await d.exec(() => {
+        const md = [...document.querySelectorAll(".msg.assistant > .md")].pop();
+        const links = [...md.querySelectorAll("a")];
+        links.forEach((a) => a.setAttribute("data-lien", a.textContent.replace(/^lien-/, "")));
+        window.__marqueurLiens = "intact";
+        return {
+          href: location.href,
+          links: Object.fromEntries(links.map((a) => [a.dataset.lien, { href: a.getAttribute("href"), external: a.hasAttribute("data-external") }])),
+        };
+      });
+      for (const [name, url] of Object.entries(LINKS)) assert.equal(before.links[name]?.href, url, `href conservé (${name})`);
+      assert.equal(before.links.fichier.href, null, "file: retiré par la désinfection");
+      assert.equal(before.links.schema.href, null, "schéma personnalisé retiré par la désinfection");
+      assert.ok(Object.values(before.links).every((l) => l.external), "data-external sur chaque lien");
+      const handles = (await d.windowHandles()).length;
+
+      // Ouvertures contrôlées : http(s) uniquement, via le navigateur du système.
+      await d.pointerClick(link("web"));
+      await waitOpened(LINKS.web);
+      await d.pointerClick(link("http"));
+      await waitOpened(LINKS.http);
+      await d.pointerClick(link("ctrl"), { keys: [""] });
+      await waitOpened(LINKS.ctrl);
+      await d.pointerClick(link("maj"), { keys: [""] });
+      await waitOpened(LINKS.maj);
+      await d.pointerClick(link("meta"), { keys: [""] });
+      await waitOpened(LINKS.meta);
+      await d.pointerClick(link("milieu"), { button: 1 });
+      await waitOpened(LINKS.milieu);
+      await d.exec((sel) => document.querySelector(sel).focus(), link("entree"));
+      await d.pressKeys("");
+      await waitOpened(LINKS.entree);
+      assert.equal(await d.exec(() => window.open("https://exemple.invalid/fenetre")), null, "window.open ne renvoie aucune fenêtre");
+      await waitOpened("https://exemple.invalid/fenetre");
+
+      // Jamais suivis : autres schémas, liens relatifs ou sans href, quel que soit le geste.
+      for (const name of ["ftp", "mail", "tel", "relatif", "ancre", "fichier", "schema"]) {
+        await d.pointerClick(link(name));
+        await d.pointerClick(link(name), { button: 1 });
+        await d.pointerClick(link(name), { keys: [""] });
+        await d.pointerClick(link(name), { keys: [""] });
+      }
+      await d.exec(() => {
+        window.open("file:///etc/passwd");
+        window.open("javascript:window.__xss='open'");
+        window.open("/relatif-open");
+      });
+      // Gestes sans ouverture : menu contextuel natif, glisser, bouton droit (auxclick).
+      const blocked = await d.exec((sel) => {
+        const a = document.querySelector(sel);
+        const cancelled = (ev) => !a.dispatchEvent(ev);
+        return {
+          contextmenu: cancelled(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })),
+          dragstart: cancelled(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() })),
+          auxRight: cancelled(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 2 })),
+          middleDown: cancelled(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 1 })),
+        };
+      }, link("web"));
+      assert.deepEqual(blocked, { contextmenu: true, dragstart: true, auxRight: true, middleDown: true });
+      await new Promise((r) => setTimeout(r, 1500));
+
+      const expected = [LINKS.web, LINKS.http, LINKS.ctrl, LINKS.maj, LINKS.meta, LINKS.milieu, LINKS.entree, "https://exemple.invalid/fenetre"];
+      assert.deepEqual(opened(), expected, "seules les adresses http(s) attendues, une fois chacune");
+      const after = await d.exec(() => ({ href: location.href, marker: window.__marqueurLiens ?? null, xss: window.__xss ?? null }));
+      assert.deepEqual(after, { href: before.href, marker: "intact", xss: null }, "la WebView n'a pas navigué");
+      assert.equal((await d.windowHandles()).length, handles, "aucune nouvelle fenêtre de WebView");
     });
 
     await step("images : seules les data URL raster base64 sont affichées", async () => {

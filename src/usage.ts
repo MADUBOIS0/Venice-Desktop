@@ -90,11 +90,18 @@ export const fmtTokens = (n: number) => {
   return String(n);
 };
 
+/** Montant en dollars selon la langue : « 1,5 $ » en français, « $1.5 » en anglais. */
+export const fmtUsd = (n: number, digits = 2) => {
+  const fr = currentLang() === "fr";
+  const s = n.toLocaleString(fr ? "fr-FR" : "en-US", { minimumFractionDigits: 0, maximumFractionDigits: digits });
+  return fr ? `${s} $` : `$${s}`;
+};
+
 export const fmtCost = (c: number | null) => {
   if (c === null) return t("costUnknown");
   if (c < 0.01) return currentLang() === "fr" ? "< 0,01 $" : "< $0.01";
   const s = c.toFixed(c < 1 ? 3 : 2).replace(".", currentLang() === "fr" ? "," : ".");
-  return `≈ ${s} $`;
+  return currentLang() === "fr" ? `≈ ${s} $` : `≈ $${s}`;
 };
 
 export function fmtDuration(ms: number): string {
