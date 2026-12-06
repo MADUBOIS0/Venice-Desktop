@@ -13,6 +13,8 @@ export const requests = [];
 export const slowStreams = [];
 /** Générations vidéo/audio en cours : nombre de consultations par modèle. */
 const jobs = new Map();
+/** Compteur des appels d'outils (identifiants uniques). */
+let callSeq = 0;
 
 const MODELS = [
   { id: "zai-org-glm-5-1", name: "GLM 5.1", traits: ["default"], privacy: "private", vision: false, code: false },
@@ -134,7 +136,19 @@ function script(req) {
   const system = text(msgs.find((m) => m.role === "system")?.content);
   const ask = text(lastUser(msgs)?.content);
   if (last.role === "tool") {
+    // Retour de délégation : synthèse de tous les rapports des sous-agents, dans l'ordre des appels.
+    const turn = msgs.findLastIndex((m) => m.role === "assistant");
+    if ((msgs[turn]?.tool_calls ?? []).some((c) => c.function?.name === "delegate")) {
+      const reports = msgs.slice(turn + 1).filter((m) => m.role === "tool").map((m) => text(m.content).replace(/\s+/g, " ").trim());
+      return { content: `Synthèse des sous-agents :\n\n${reports.map((r, i) => `${i + 1}. ${r}`).join("\n")}` };
+    }
     return { content: `Outil terminé. Résultat : ${text(last.content).slice(0, 200)}` };
+  }
+  // « DÉLÈGUE consigne 1 || consigne 2 … » : un appel `delegate` par consigne (agent principal).
+  const delegate = ask.match(/DÉLÈGUE (.+)/s);
+  if (delegate) {
+    const briefs = delegate[1].split("||").map((b) => b.trim()).filter(Boolean);
+    return { toolCalls: briefs.map((prompt, i) => ({ name: "delegate", arguments: { description: `Sous-tâche ${i + 1}`, prompt } })) };
   }
   // « LENT n étiquette » : réponse diffusée en n secondes (exécutions en arrière-plan, file d'attente).
   const slow = ask.match(/LENT (\d+)\s*(.*)/);
@@ -246,8 +260,9 @@ function chat(req, res) {
   // Comme Venice : part de l'entrée servie depuis le cache de contexte.
   const usage = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 80 } };
   if (out.toolCalls) {
+    // Identifiants uniques, même pour des exécutions parallèles servies dans la même milliseconde.
     const tool_calls = out.toolCalls.map((t, i) => ({
-      id: `call_${Date.now() % 1e6}${i}`,
+      id: `call_${Date.now() % 1e6}_${++callSeq}`,
       type: "function",
       index: i,
       function: { name: t.name, arguments: JSON.stringify(t.arguments) },
@@ -412,7 +427,8 @@ export function startMock(port = 0) {
       }
       if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
         const parsed = JSON.parse(body);
-        requests.push({ auth: req.headers.authorization, ...parsed });
+        // `at` : heure de réception (ordre des requêtes des exécutions parallèles).
+        requests.push({ auth: req.headers.authorization, at: Date.now(), ...parsed });
         if (parsed.venice_parameters?.enable_e2ee) return chatE2ee(parsed, req.headers, res);
         return chat(parsed, res);
       }
