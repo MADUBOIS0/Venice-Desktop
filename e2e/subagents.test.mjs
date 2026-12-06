@@ -7,7 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { requests, slowStreams } from "./mock-venice.mjs";
+import { requests, sansBulletin, slowStreams } from "./mock-venice.mjs";
 import { idle, launch, send as sendTo, setValue, step as stepOf } from "./harness.mjs";
 
 let app;
@@ -53,8 +53,11 @@ const text = (c) => (typeof c === "string" ? c : (c ?? []).map((p) => p.text ?? 
 const chats = () => requests.filter((r) => !r.path && Array.isArray(r.messages));
 const isSub = (r) => text(r.messages.find((m) => m.role === "system")?.content).includes(SUB);
 const toolNames = (r) => (r.tools ?? []).map((x) => x.function?.name);
-/** Requêtes d'un sous-agent, reconnu à sa consigne (premier message utilisateur). */
-const subRequests = (brief) => chats().filter((r) => isSub(r) && text(r.messages.find((m) => m.role === "user")?.content) === brief);
+/**
+ * Requêtes d'un sous-agent, reconnu à sa consigne (premier message utilisateur, sans le bulletin
+ * partagé que l'application ajoute au dernier message quand d'autres agents travaillent).
+ */
+const subRequests = (brief) => chats().filter((r) => isSub(r) && sansBulletin(text(r.messages.find((m) => m.role === "user")?.content)) === brief);
 /** Requêtes de l'agent principal dont la question contient `needle`. */
 const leadRequests = (needle) => chats().filter((r) => !isSub(r) && JSON.stringify(r.messages).includes(needle));
 
@@ -192,7 +195,10 @@ test("sous-agents (délégation)", async (t) => {
       assert.equal(subs.length, 1, `une requête pour le sous-agent « ${brief} »`);
       const [r] = subs;
       assert.deepEqual(r.messages.map((m) => m.role), ["system", "user"], "consigne seule, sans le fil de l'agent principal");
-      assert.ok(!JSON.stringify(r.messages).includes("DÉLÈGUE"), "le sous-agent ne voit pas la question de l'utilisateur");
+      // Le bulletin partagé nomme l'agent principal (titre de la conversation) : seul le reste compte.
+      const own = r.messages.map((m) => sansBulletin(text(m.content)));
+      assert.ok(!own.some((c) => c.includes("DÉLÈGUE")), "le sous-agent ne voit pas la question de l'utilisateur");
+      assert.equal(own[1], brief, "consigne transmise telle quelle");
       assert.ok(toolNames(r).length > 0, "le sous-agent a les outils du projet");
       assert.ok(!toolNames(r).includes("delegate"), "pas de délégation pour un sous-agent");
     }

@@ -27,6 +27,51 @@ const MODELS = [
 const lastUser = (messages) => [...messages].reverse().find((m) => m.role === "user");
 const text = (c) => (typeof c === "string" ? c : (c ?? []).map((p) => p.text ?? "").join(""));
 
+/**
+ * Bulletin partagé (mode Code) : l'application ajoute au dernier message de la requête un résumé
+ * `<bulletin>…</bulletin>` des autres agents du dossier. Il cite leurs titres (« DÉLÈGUE … »…) :
+ * le scénario se choisit sans lui (les requêtes enregistrées le gardent, pour les vérifications).
+ */
+export const sansBulletin = (s) => s.replace(/\n\n<bulletin>[\s\S]*?<\/bulletin>/g, "");
+const stripBulletin = (m) => ({
+  ...m,
+  content:
+    typeof m.content === "string"
+      ? sansBulletin(m.content)
+      : Array.isArray(m.content)
+        ? m.content.map((p) => (typeof p.text === "string" ? { ...p, text: sansBulletin(p.text) } : p))
+        : m.content,
+});
+
+/** Fichier lu par l'étape « PAUSE » d'un enchaînement (créé par le test dans le dossier de projet). */
+export const PAUSE_FILE = "lisez-moi.txt";
+
+/**
+ * Étape d'un enchaînement (« ENCHAÎNE étape 1 ;; étape 2 … ») : un appel d'outil, ou la réponse
+ * finale. « PAUSE n étiquette » : flux de n secondes terminé par la lecture de PAUSE_FILE.
+ */
+function chainStep(part) {
+  const write = part.match(/^ÉCRIS (\S+)/);
+  if (write) return { toolCalls: [{ name: "write_file", arguments: { path: write[1], content: "écrit par le test e2e du bulletin\n" } }] };
+  const read = part.match(/^LIS (\S+)/);
+  if (read) return { toolCalls: [{ name: "read_file", arguments: { path: read[1] } }] };
+  const note = part.match(/^NOTE (.+)/s);
+  if (note) return { toolCalls: [{ name: "post_note", arguments: { note: note[1] } }] };
+  const run = part.match(/^EXÉCUTE (.+)/);
+  if (run) return { toolCalls: [{ name: "run_command", arguments: { command: run[1] } }] };
+  const pause = part.match(/^PAUSE (\d+)\s*(.*)/);
+  if (pause) return { slow: { label: pause[2].trim(), ms: Number(pause[1]) * 1000 }, toolCalls: [{ name: "read_file", arguments: { path: PAUSE_FILE } }] };
+  const slow = part.match(/^LENT (\d+)\s*(.*)/);
+  if (slow) {
+    const label = slow[2].trim();
+    return {
+      slow: { label, ms: Number(slow[1]) * 1000 },
+      content: `Début de la réponse lente (${label}). ${"Le flux continue pendant ce temps. ".repeat(4)}Fin de la réponse lente : ${label} clémentine.`,
+    };
+  }
+  return { content: `Étape finale : ${part}.` };
+}
+
 const IMAGE_MODELS = [
   { id: "image-e2e", name: "Image E2E", traits: ["default"], constraints: { promptCharacterLimit: 1500, steps: { default: 8, max: 30 }, widthHeightDivisor: 16 } },
   { id: "image-format-e2e", name: "Image à formats", traits: [], constraints: { aspectRatios: ["1:1", "16:9"], defaultAspectRatio: "1:1", promptCharacterLimit: 1500, steps: { default: 8, max: 8 }, widthHeightDivisor: 1 } },
@@ -131,7 +176,7 @@ export const CODE_BLOCKS = [
 
 /** Réponse scénarisée : texte, ou appel d'outil puis texte une fois le résultat reçu. */
 function script(req) {
-  const msgs = req.messages;
+  const msgs = req.messages.map(stripBulletin);
   const last = msgs[msgs.length - 1];
   const system = text(msgs.find((m) => m.role === "system")?.content);
   const ask = text(lastUser(msgs)?.content);
@@ -142,8 +187,15 @@ function script(req) {
       const reports = msgs.slice(turn + 1).filter((m) => m.role === "tool").map((m) => text(m.content).replace(/\s+/g, " ").trim());
       return { content: `Synthèse des sous-agents :\n\n${reports.map((r, i) => `${i + 1}. ${r}`).join("\n")}` };
     }
-    return { content: `Outil terminé. Résultat : ${text(last.content).slice(0, 200)}` };
   }
+  // « ENCHAÎNE étape 1 ;; étape 2 … » : une étape par tour de l'assistant depuis la question.
+  const chain = ask.match(/^ENCHAÎNE (.+)/s);
+  if (chain) {
+    const parts = chain[1].split(";;").map((p) => p.trim()).filter(Boolean);
+    const done = msgs.slice(msgs.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "assistant").length;
+    return done < parts.length ? chainStep(parts[done]) : { content: "Enchaînement terminé." };
+  }
+  if (last.role === "tool") return { content: `Outil terminé. Résultat : ${text(last.content).slice(0, 200)}` };
   // « DÉLÈGUE consigne 1 || consigne 2 … » : un appel `delegate` par consigne (agent principal).
   const delegate = ask.match(/DÉLÈGUE (.+)/s);
   if (delegate) {
@@ -267,10 +319,13 @@ function chat(req, res) {
       index: i,
       function: { name: t.name, arguments: JSON.stringify(t.arguments) },
     }));
-    return sse(res, [
+    const chunks = [
       { choices: [{ index: 0, delta: { role: "assistant", content: "", tool_calls }, finish_reason: "tool_calls" }] },
       { choices: [], usage },
-    ]);
+    ];
+    // « PAUSE » : l'appel d'outil n'arrive qu'au bout du délai (un premier morceau vide part tout de suite).
+    if (out.slow) return sseSlow(res, [{ choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] }, ...chunks], out.slow);
+    return sse(res, chunks);
   }
   const parts = out.content.match(/.{1,16}/gsu) ?? [""];
   const head = out.citations ? [{ choices: [], venice_parameters: { web_search_citations: out.citations } }] : [];
