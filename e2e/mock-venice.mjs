@@ -6,8 +6,15 @@ import { attestation, decrypt, enclavePubHex, encryptFor } from "./enclave.mjs";
 
 /** Requêtes reçues, pour les vérifications des tests. */
 export const requests = [];
+/**
+ * Réponses lentes (« LENT n ») : début et fin de chaque flux, et `aborted` si le client a coupé
+ * la connexion (arrêt demandé), pour vérifier l'ordre des exécutions (file d'attente).
+ */
+export const slowStreams = [];
 /** Générations vidéo/audio en cours : nombre de consultations par modèle. */
 const jobs = new Map();
+/** Compteur des appels d'outils (identifiants uniques). */
+let callSeq = 0;
 
 const MODELS = [
   { id: "zai-org-glm-5-1", name: "GLM 5.1", traits: ["default"], privacy: "private", vision: false, code: false },
@@ -19,6 +26,51 @@ const MODELS = [
 
 const lastUser = (messages) => [...messages].reverse().find((m) => m.role === "user");
 const text = (c) => (typeof c === "string" ? c : (c ?? []).map((p) => p.text ?? "").join(""));
+
+/**
+ * Bulletin partagé (mode Code) : l'application ajoute au dernier message de la requête un résumé
+ * `<bulletin>…</bulletin>` des autres agents du dossier. Il cite leurs titres (« DÉLÈGUE … »…) :
+ * le scénario se choisit sans lui (les requêtes enregistrées le gardent, pour les vérifications).
+ */
+export const sansBulletin = (s) => s.replace(/\n\n<bulletin>[\s\S]*?<\/bulletin>/g, "");
+const stripBulletin = (m) => ({
+  ...m,
+  content:
+    typeof m.content === "string"
+      ? sansBulletin(m.content)
+      : Array.isArray(m.content)
+        ? m.content.map((p) => (typeof p.text === "string" ? { ...p, text: sansBulletin(p.text) } : p))
+        : m.content,
+});
+
+/** Fichier lu par l'étape « PAUSE » d'un enchaînement (créé par le test dans le dossier de projet). */
+export const PAUSE_FILE = "lisez-moi.txt";
+
+/**
+ * Étape d'un enchaînement (« ENCHAÎNE étape 1 ;; étape 2 … ») : un appel d'outil, ou la réponse
+ * finale. « PAUSE n étiquette » : flux de n secondes terminé par la lecture de PAUSE_FILE.
+ */
+function chainStep(part) {
+  const write = part.match(/^ÉCRIS (\S+)/);
+  if (write) return { toolCalls: [{ name: "write_file", arguments: { path: write[1], content: "écrit par le test e2e du bulletin\n" } }] };
+  const read = part.match(/^LIS (\S+)/);
+  if (read) return { toolCalls: [{ name: "read_file", arguments: { path: read[1] } }] };
+  const note = part.match(/^NOTE (.+)/s);
+  if (note) return { toolCalls: [{ name: "post_note", arguments: { note: note[1] } }] };
+  const run = part.match(/^EXÉCUTE (.+)/);
+  if (run) return { toolCalls: [{ name: "run_command", arguments: { command: run[1] } }] };
+  const pause = part.match(/^PAUSE (\d+)\s*(.*)/);
+  if (pause) return { slow: { label: pause[2].trim(), ms: Number(pause[1]) * 1000 }, toolCalls: [{ name: "read_file", arguments: { path: PAUSE_FILE } }] };
+  const slow = part.match(/^LENT (\d+)\s*(.*)/);
+  if (slow) {
+    const label = slow[2].trim();
+    return {
+      slow: { label, ms: Number(slow[1]) * 1000 },
+      content: `Début de la réponse lente (${label}). ${"Le flux continue pendant ce temps. ".repeat(4)}Fin de la réponse lente : ${label} clémentine.`,
+    };
+  }
+  return { content: `Étape finale : ${part}.` };
+}
 
 const IMAGE_MODELS = [
   { id: "image-e2e", name: "Image E2E", traits: ["default"], constraints: { promptCharacterLimit: 1500, steps: { default: 8, max: 30 }, widthHeightDivisor: 16 } },
@@ -124,12 +176,40 @@ export const CODE_BLOCKS = [
 
 /** Réponse scénarisée : texte, ou appel d'outil puis texte une fois le résultat reçu. */
 function script(req) {
-  const msgs = req.messages;
+  const msgs = req.messages.map(stripBulletin);
   const last = msgs[msgs.length - 1];
   const system = text(msgs.find((m) => m.role === "system")?.content);
   const ask = text(lastUser(msgs)?.content);
   if (last.role === "tool") {
-    return { content: `Outil terminé. Résultat : ${text(last.content).slice(0, 200)}` };
+    // Retour de délégation : synthèse de tous les rapports des sous-agents, dans l'ordre des appels.
+    const turn = msgs.findLastIndex((m) => m.role === "assistant");
+    if ((msgs[turn]?.tool_calls ?? []).some((c) => c.function?.name === "delegate")) {
+      const reports = msgs.slice(turn + 1).filter((m) => m.role === "tool").map((m) => text(m.content).replace(/\s+/g, " ").trim());
+      return { content: `Synthèse des sous-agents :\n\n${reports.map((r, i) => `${i + 1}. ${r}`).join("\n")}` };
+    }
+  }
+  // « ENCHAÎNE étape 1 ;; étape 2 … » : une étape par tour de l'assistant depuis la question.
+  const chain = ask.match(/^ENCHAÎNE (.+)/s);
+  if (chain) {
+    const parts = chain[1].split(";;").map((p) => p.trim()).filter(Boolean);
+    const done = msgs.slice(msgs.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "assistant").length;
+    return done < parts.length ? chainStep(parts[done]) : { content: "Enchaînement terminé." };
+  }
+  if (last.role === "tool") return { content: `Outil terminé. Résultat : ${text(last.content).slice(0, 200)}` };
+  // « DÉLÈGUE consigne 1 || consigne 2 … » : un appel `delegate` par consigne (agent principal).
+  const delegate = ask.match(/DÉLÈGUE (.+)/s);
+  if (delegate) {
+    const briefs = delegate[1].split("||").map((b) => b.trim()).filter(Boolean);
+    return { toolCalls: briefs.map((prompt, i) => ({ name: "delegate", arguments: { description: `Sous-tâche ${i + 1}`, prompt } })) };
+  }
+  // « LENT n étiquette » : réponse diffusée en n secondes (exécutions en arrière-plan, file d'attente).
+  const slow = ask.match(/LENT (\d+)\s*(.*)/);
+  if (slow) {
+    const label = slow[2].trim();
+    return {
+      slow: { label, ms: Number(slow[1]) * 1000 },
+      content: `Début de la réponse lente (${label}). ${"Le flux continue pendant ce temps. ".repeat(4)}Fin de la réponse lente : ${label} clémentine.`,
+    };
   }
   const run = ask.match(/EXÉCUTE (.+)/);
   if (run) return { toolCalls: [{ name: "run_command", arguments: { command: run[1] } }] };
@@ -199,31 +279,65 @@ function sse(res, chunks) {
   res.end("data: [DONE]\n\n");
 }
 
+/** Flux SSE étalé sur `ms` millisecondes ; s'interrompt si le client coupe la connexion. */
+function sseSlow(res, chunks, { label, ms }) {
+  const entry = { label, start: Date.now(), end: 0, aborted: false };
+  slowStreams.push(entry);
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  const delay = ms / Math.max(1, chunks.length);
+  let i = 0;
+  let timer;
+  res.on("close", () => {
+    clearTimeout(timer);
+    if (!entry.end) {
+      entry.end = Date.now();
+      entry.aborted = true;
+    }
+  });
+  const next = () => {
+    if (res.destroyed) return;
+    if (i < chunks.length) {
+      res.write(`data: ${JSON.stringify(chunks[i++])}\n\n`);
+      timer = setTimeout(next, delay);
+      return;
+    }
+    entry.end = Date.now();
+    res.end("data: [DONE]\n\n");
+  };
+  next();
+}
+
 function chat(req, res) {
   const out = script(req);
   // Comme Venice : part de l'entrée servie depuis le cache de contexte.
   const usage = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 80 } };
   if (out.toolCalls) {
+    // Identifiants uniques, même pour des exécutions parallèles servies dans la même milliseconde.
     const tool_calls = out.toolCalls.map((t, i) => ({
-      id: `call_${Date.now() % 1e6}${i}`,
+      id: `call_${Date.now() % 1e6}_${++callSeq}`,
       type: "function",
       index: i,
       function: { name: t.name, arguments: JSON.stringify(t.arguments) },
     }));
-    return sse(res, [
+    const chunks = [
       { choices: [{ index: 0, delta: { role: "assistant", content: "", tool_calls }, finish_reason: "tool_calls" }] },
       { choices: [], usage },
-    ]);
+    ];
+    // « PAUSE » : l'appel d'outil n'arrive qu'au bout du délai (un premier morceau vide part tout de suite).
+    if (out.slow) return sseSlow(res, [{ choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] }, ...chunks], out.slow);
+    return sse(res, chunks);
   }
   const parts = out.content.match(/.{1,16}/gsu) ?? [""];
   const head = out.citations ? [{ choices: [], venice_parameters: { web_search_citations: out.citations } }] : [];
-  sse(res, [
+  const chunks = [
     ...head,
     ...parts.map((p) => ({ choices: [{ index: 0, delta: { content: p }, finish_reason: null }] })),
     { choices: [{ index: 0, delta: { content: "" }, finish_reason: "stop" }] },
     // Venice (comme OpenAI) envoie la consommation dans un dernier morceau sans choix.
     { choices: [], usage },
-  ]);
+  ];
+  if (out.slow) return sseSlow(res, chunks, out.slow);
+  sse(res, chunks);
 }
 
 const modelJson = (m) => ({
@@ -368,7 +482,8 @@ export function startMock(port = 0) {
       }
       if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
         const parsed = JSON.parse(body);
-        requests.push({ auth: req.headers.authorization, ...parsed });
+        // `at` : heure de réception (ordre des requêtes des exécutions parallèles).
+        requests.push({ auth: req.headers.authorization, at: Date.now(), ...parsed });
         if (parsed.venice_parameters?.enable_e2ee) return chatE2ee(parsed, req.headers, res);
         return chat(parsed, res);
       }

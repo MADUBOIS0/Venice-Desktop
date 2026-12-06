@@ -63,6 +63,11 @@
             <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5" /><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="8" r="2.5" /><path d="M6 8.5v7M18 10.5c0 4-6 3-10.5 6" /></svg>
             <span>git</span>
           </button>
+          <button id="tasks-btn" class="chip-btn tasks-btn" data-i18n-title="tasksTitle" aria-haspopup="dialog" aria-expanded="false" aria-controls="tasks-panel" hidden>
+            <span class="pulse"></span>
+            <span class="tasks-label"></span>
+            <span class="tasks-badge" hidden></span>
+          </button>
           <select id="perm-select" data-i18n-title="permissionsTitle" hidden>
             <option value="ask" data-i18n="askAll">Tout demander</option>
             <option value="acceptEdits" data-i18n="acceptEdits">Modifs auto</option>
@@ -77,6 +82,7 @@
             <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14" /></svg>
           </button>
         </header>
+        <div id="tasks-panel" class="tasks-panel" role="dialog" data-i18n-aria="tasksPanelAria" hidden></div>
 
         <section id="messages" aria-live="polite"></section>
 
@@ -488,10 +494,13 @@
               <label><span data-i18n="maxStepsPerTask">Étapes max par tâche</span>
                 <input id="s-max-steps" type="number" min="5" max="1000" step="5" />
               </label>
-              <label><span data-i18n="autoCompaction">Compaction automatique du contexte (%)</span>
-                <input id="s-compact" type="number" min="0" max="95" step="5" data-i18n-title="neverCompact" />
+              <label><span data-i18n="maxParallelRuns">Tâches simultanées max</span>
+                <input id="s-max-parallel" type="number" min="1" max="16" step="1" data-i18n-title="maxParallelRunsHint" />
               </label>
             </div>
+            <label><span data-i18n="autoCompaction">Compaction automatique du contexte (%)</span>
+              <input id="s-compact" type="number" min="0" max="95" step="5" data-i18n-title="neverCompact" />
+            </label>
             <label id="s-shell-wrap"><span data-i18n="shellWindows">Shell pour les commandes (Windows)</span>
               <select id="s-shell">
                 <option value="auto" data-i18n="shellAuto">Automatique : Git Bash, sinon PowerShell 7, sinon PowerShell 5.1</option>

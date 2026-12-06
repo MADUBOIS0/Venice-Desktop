@@ -417,7 +417,10 @@ export async function chooseWorkspace() {
 }
 
 export function updateComposerState() {
-  el.app.classList.toggle("is-streaming", !!state.busy);
-  el.sendBtn.title = state.busy ? t("stopTitle") : t("sendTitle");
+  // Pendant une exécution, un brouillon s'envoie comme nouvelle tâche ; sinon le bouton arrête.
+  const draft = !!el.input.value.trim() || state.pending.images.length > 0 || state.pending.files.length > 0;
+  const stopping = !!state.busy && !draft;
+  el.app.classList.toggle("is-streaming", stopping);
+  el.sendBtn.title = stopping ? t("stopTitle") : state.busy ? t("sendAsTaskTitle") : t("sendTitle");
   el.hint.textContent = state.settings?.sendOnEnter ? t("enterToSend") : t("ctrlEnterToSend");
 }

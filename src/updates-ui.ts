@@ -3,7 +3,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
 import { escapeHtml } from "./markdown";
-import { $, el, errMsg, state } from "./state";
+import { $, activeRuns, el, errMsg, state } from "./state";
 import { toast } from "./ui";
 import { locale, t } from "./i18n";
 
@@ -50,7 +50,8 @@ el.updateBanner.addEventListener("click", (e) => {
 /** Télécharge, vérifie la signature, installe puis redémarre (géré côté Rust). */
 async function installUpdate() {
   if (installing) return;
-  if (state.busy) {
+  // Toutes conversations confondues : l'installation redémarre l'application.
+  if (activeRuns().length) {
     toast(t("waitForTask"), true);
     return;
   }

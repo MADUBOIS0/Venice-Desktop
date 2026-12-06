@@ -1,5 +1,5 @@
 // État partagé de l'interface : éléments du DOM, conversation ouverte, brouillon et options effectives.
-import type { ConversationSummary, Conversation, InstructionFile, Kind, McpServerStatus, MediaMode, ModelInfo, PermissionMode, ProjectContext, Risk, Settings, Task, TextFile, ToolContext, UpdateInfo } from "./api";
+import type { ConversationSummary, Conversation, InstructionFile, Kind, McpServerStatus, MediaMode, Message, ModelInfo, PermissionMode, ProjectContext, Risk, Settings, SubagentRec, Task, TextFile, ToolContext, UpdateInfo } from "./api";
 import { systemPrompt, type Platform } from "./agent";
 import { parseRemote } from "./ssh-ui";
 import { findProject, projectChars } from "./projects-ui";
@@ -72,6 +72,8 @@ export interface Activity {
 /** Bilan du dernier tour de l'agent, affiché tant que rien d'autre ne se passe. */
 export interface RunOutcome {
   convId: string;
+  /** Tâche de l'exécution terminée : « Continuer » la relance (et non le fil principal). */
+  taskId?: string;
   kind: "done" | "stopped" | "error" | "limit" | "denied" | "truncated";
   /** Recalculé à chaque affichage : suit la langue de l'interface. */
   text: () => string;
@@ -106,6 +108,24 @@ export interface RunState {
   /** Décisions d'approbation en attente, propres à ce run. */
   approvals: Map<string, (d: "allow" | "always" | "deny") => void>;
   lastRun: RunOutcome | null;
+  /** En file d'attente : le nombre maximal d'exécutions simultanées est atteint. */
+  queued?: boolean;
+  /** Modèle figé au démarrage (une tâche lancée ensuite avec un autre modèle ne le change pas). */
+  model: string;
+  /** Exécution interne (compaction manuelle) : ne transforme pas l'envoi suivant en tâche. */
+  internal?: boolean;
+  /** Messages produits par cette exécution (question de départ comprise). */
+  own: Set<string>;
+  /**
+   * Contexte figé au démarrage : messages visibles par cette exécution, hors ceux des autres
+   * exécutions alors en cours (une tâche ne voit pas le travail inachevé des autres).
+   */
+  context: Set<string>;
+  /**
+   * Sous-agent lancé par l'outil `delegate` : son agent principal, le message qui porte l'appel
+   * (redessiné à chaque changement) et l'enregistrement où vit son déroulé. `taskId` = `rec.id`.
+   */
+  sub?: { parent: RunState; host: Message; rec: SubagentRec };
 }
 
 /** Décision d'approbation d'un outil, en attente de choix dans une carte. */
@@ -116,26 +136,52 @@ export const uid = () => crypto.randomUUID();
 /** Approbations vides : renvoyées quand aucune conversation n'est affichée. */
 const EMPTY_APPROVALS = new Map<string, ApprovalResolve>();
 
-/** Exécution en cours (ou passée) d'une conversation, si elle existe. */
-export const runFor = (convId: string): RunState | undefined => state.runs.get(convId);
+/** Exécutions actives d'une conversation (plusieurs tâches possibles), les plus anciennes d'abord. */
+export const runsOf = (convId: string): RunState[] =>
+  [...state.runs.values()].filter((r) => r.convId === convId && r.busy).sort((a, b) => a.startedAt - b.startedAt);
 
-/** Crée (au besoin) et renvoie l'état d'exécution d'une conversation. */
-export const ensureRun = (convId: string): RunState => {
-  let r = state.runs.get(convId);
-  if (!r) {
-    r = {
-      id: uid(),
-      convId,
-      startedAt: Date.now(),
-      busy: null,
-      activity: null,
-      approvals: new Map(),
-      lastRun: null,
-    };
-    state.runs.set(convId, r);
-  }
+/**
+ * Exécution « sélectionnée » d'une conversation : celle choisie dans le fil (bloc de tâche),
+ * sinon la plus récente. C'est elle que suivent la barre d'activité, Échap et le bouton d'arrêt.
+ */
+export const runFor = (convId: string): RunState | undefined => {
+  const runs = runsOf(convId);
+  const sel = state.selectedRun.get(convId);
+  // Par défaut, un agent principal plutôt qu'un de ses sous-agents.
+  return runs.find((r) => r.id === sel) ?? runs.filter((r) => !r.sub).pop() ?? runs[runs.length - 1];
+};
+
+/** Exécution d'une tâche précise (undefined = fil principal), si elle tourne. */
+export const runOfTask = (convId: string, taskId?: string) => runsOf(convId).find((r) => r.taskId === taskId);
+
+/** Enregistre une nouvelle exécution (retirée de `state.runs` à la fin). */
+export const newRun = (convId: string, taskId?: string): RunState => {
+  const r: RunState = {
+    id: uid(),
+    convId,
+    ...(taskId ? { taskId } : {}),
+    startedAt: Date.now(),
+    busy: null,
+    activity: null,
+    approvals: new Map(),
+    lastRun: null,
+    model: "",
+    own: new Set(),
+    context: new Set(),
+  };
+  state.runs.set(r.id, r);
   return r;
 };
+
+/** Exécutions actives (en cours ou en file d'attente), toutes conversations confondues. */
+export const activeRuns = (): RunState[] => [...state.runs.values()].filter((r) => r.busy);
+
+/** Conversation d'une exécution : l'objet vivant (modifié par la boucle), sinon celui affiché. */
+export const convOf = (id: string): Conversation | undefined =>
+  state.live.get(id) ?? (state.current?.id === id ? state.current : undefined);
+
+/** Vrai si la conversation est celle affichée (rendu du fil, barre d'activité, compteur). */
+export const shown = (conv: Conversation) => state.current === conv;
 
 export const state = {
   settings: null as unknown as Settings,
@@ -180,26 +226,31 @@ export const state = {
    * conversation a son propre run, ce qui permet à plusieurs agents de tourner en parallèle.
    */
   runs: new Map<string, RunState>(),
+  /** Exécution choisie dans chaque conversation (id de run), cf. `runFor`. */
+  selectedRun: new Map<string, string>(),
+  /** Bilan de la dernière exécution terminée, par conversation. */
+  lastRuns: new Map<string, RunOutcome>(),
+  /**
+   * Conversations dont une exécution est en cours : l'objet en mémoire fait foi (la boucle le
+   * modifie et l'enregistre), il est réutilisé quand on rouvre la conversation au lieu d'une
+   * copie relue sur le disque, ce qui permet de changer de conversation pendant la génération.
+   */
+  live: new Map<string, Conversation>(),
+  // Accesseurs en lecture seule, liés à la conversation affichée : les exécutions écrivent
+  // directement dans leur `RunState`.
   get busy() {
     return state.current ? runFor(state.current.id)?.busy ?? null : null;
   },
-  set busy(v) {
-    if (state.current) ensureRun(state.current.id).busy = v;
-  },
-  get approvals() {
-    return state.current ? ensureRun(state.current.id).approvals : EMPTY_APPROVALS;
+  /** Approbations en attente de toutes les tâches de la conversation affichée (cartes du fil). */
+  get approvals(): ReadonlyMap<string, ApprovalResolve> {
+    const runs = state.current ? runsOf(state.current.id) : [];
+    return runs.length === 1 ? runs[0].approvals : runs.length ? new Map(runs.flatMap((r) => [...r.approvals])) : EMPTY_APPROVALS;
   },
   get activity() {
     return state.current ? runFor(state.current.id)?.activity ?? null : null;
   },
-  set activity(v) {
-    if (state.current) ensureRun(state.current.id).activity = v;
-  },
   get lastRun() {
-    return state.current ? runFor(state.current.id)?.lastRun ?? null : null;
-  },
-  set lastRun(v) {
-    if (state.current) ensureRun(state.current.id).lastRun = v;
+    return state.current ? state.lastRuns.get(state.current.id) ?? null : null;
   },
   update: null as UpdateInfo | null,
   /** Projet affiché dans la barre latérale ("" = toutes les conversations). */
@@ -228,21 +279,27 @@ function platformFor(conv: Conversation): Platform {
 /** Seuil au-delà duquel seuls des extraits sont joints (knowledge::FULL_CONTEXT_CHARS). */
 export const FULL_PROJECT_CHARS = 60_000;
 
-function projectFilesFor(conv: Conversation): string | undefined {
+/**
+ * Clé des extraits de projet préparés : la conversation, ou `conv:tâche` pour une tâche
+ * parallèle (chaque tâche a sa propre question, donc ses propres extraits).
+ */
+export const projectKey = (convId: string, taskId?: string) => (taskId ? `${convId}:${taskId}` : convId);
+
+function projectFilesFor(conv: Conversation, key = conv.id): string | undefined {
   const p = findProject(conv.projectId);
   if (!p) return undefined;
-  const ctx = state.projectCtx.get(conv.id);
+  const ctx = state.projectCtx.get(key);
   if (ctx) return ctx.text;
   // Pas encore préparé (estimation du contexte) : un gros projet n'est jamais joint en entier.
   return projectChars(p) > FULL_PROJECT_CHARS ? t("projectPromptExcerpts") : undefined;
 }
 
 /** Invite système complète : consignes du dossier (AGENTS.md…) et projet inclus. */
-export const sysPrompt = (conv: Conversation) =>
+export const sysPrompt = (conv: Conversation, key = conv.id) =>
   systemPrompt(conv, state.settings, platformFor(conv), {
     instructions: conv.kind === "code" && conv.workspace ? state.instructions.get(conv.workspace) : undefined,
     project: findProject(conv.projectId),
-    projectFiles: projectFilesFor(conv),
+    projectFiles: projectFilesFor(conv, key),
     nativeSearch: state.platform.nativeSearch,
   });
 
@@ -282,12 +339,12 @@ export const opts = () => {
   };
 };
 
-export const toolCtx = (c: Conversation): ToolContext => ({
+export const toolCtx = (c: Conversation, key = c.id): ToolContext => ({
   workspace: c.kind === "code" ? c.workspace : undefined,
   web: !!c.webSearch,
   mcp: c.mcp !== false,
   system: c.kind === "code" && !!c.systemAccess,
-  project: c.projectId && state.projectCtx.get(c.id)?.mode === "excerpts" ? c.projectId : undefined,
+  project: c.projectId && state.projectCtx.get(key)?.mode === "excerpts" ? c.projectId : undefined,
 });
 
 export const maxContext = (model: string) => state.models.find((m) => m.id === model)?.maxContextLength ?? null;

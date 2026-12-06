@@ -1,6 +1,6 @@
 // Logique « agent » indépendante du DOM : invites système, conversion vers l'API,
 // politique d'approbation et rendu des cartes d'outils.
-import type { ApiMessage, Conversation, InstructionFile, Project, Risk, Settings, ToolCallRec } from "./api";
+import type { ApiMessage, Conversation, InstructionFile, Project, Risk, Settings, ToolCallRec, ToolDef } from "./api";
 import { escapeHtml } from "./markdown";
 import { locale, t } from "./i18n";
 
@@ -101,6 +101,41 @@ export function systemPrompt(conv: Conversation, settings: Settings, platform: P
 
 export const INIT_AGENTS_PROMPT = () => t("initAgentsPrompt");
 
+// ---------------------------------------------------------------- délégation (sous-agents)
+
+/** Outil de délégation, géré par l'application (jamais envoyé au backend). */
+export const DELEGATE_TOOL = "delegate";
+/** Sous-agents au plus par tour de l'agent principal (au-delà : erreur renvoyée au modèle). */
+export const MAX_SUBAGENTS = 6;
+
+/** Définition de l'outil `delegate`, proposé à l'agent principal en mode Code. */
+export function delegateToolDef(): ToolDef {
+  return {
+    risk: "read",
+    definition: {
+      type: "function",
+      function: {
+        name: DELEGATE_TOOL,
+        description: `Delegate a self-contained piece of work to a sub-agent that works in this project with the same tools as you (its actions follow the same approval rules). Call this tool several times in the same turn to run up to ${MAX_SUBAGENTS} sub-agents in parallel: you wait until all of them are finished and receive each one's final report as the tool result.
+Use it for independent parts of a larger task: exploring separate areas of the code, independent changes to different files, research. Do simple or tightly coupled work yourself.
+A sub-agent starts with no memory of this conversation, so the prompt must be a complete brief: the goal, the relevant files and context, constraints, and what to report back. Never give two sub-agents the same files to change. Sub-agents cannot delegate further. After the reports arrive, check and combine them for the user.`,
+        parameters: {
+          type: "object",
+          properties: {
+            description: { type: "string", description: "Short title of the task (3 to 6 words), shown to the user." },
+            prompt: { type: "string", description: "Complete, self-contained brief for the sub-agent." },
+          },
+          required: ["description", "prompt"],
+        },
+      },
+    },
+  };
+}
+
+/** Ajouté à l'invite système d'un sous-agent. */
+export const SUBAGENT_PROMPT = `You are a sub-agent. A lead agent delegated the task in the first user message to you: that message is your complete brief. Nobody can answer questions while you work, so work autonomously with your tools and make reasonable assumptions when something is unclear (mention them in your report). Stay within the scope of the brief. Other agents may be changing files in this project at the same time: read a file right before you edit it.
+When you are done, end your turn with a final report: what you did and found, the files you changed, how you verified it, and anything left undone. The report is the only part of your work the lead agent sees, so make it complete but concise.`;
+
 /** Au-delà de ces derniers tours d'outils, les anciens résultats sont tronqués dans les requêtes. */
 const KEEP_FULL_TOOL_TURNS = 8;
 const OLD_RESULT_CHARS = 1500;
@@ -188,7 +223,12 @@ const ICONS: Record<string, string> = {
   edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
   term: '<svg viewBox="0 0 24 24"><path d="m4 17 6-5-6-5M12 19h8"/></svg>',
   plug: '<svg viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/></svg>',
+  note: '<svg viewBox="0 0 24 24"><path d="M5 4h14v12l-4 4H5z"/><path d="M15 20v-4h4M8 9h8M8 13h5"/></svg>',
+  agent: '<svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5 6.5 17M12 11.5l5.5 5.5"/></svg>',
 };
+
+/** Icône d'un sous-agent (carte dans le fil). */
+export const AGENT_ICON = ICONS.agent;
 
 /** L'agent s'arrête-t-il en annonçant une action au lieu de l'exécuter ? */
 export function looksUnfinished(text: string): boolean {
@@ -225,6 +265,11 @@ export function toolTitle(tc: ToolCallRec): { icon: string; html: string } {
       return { icon: ICONS.edit, html: `${t("editFile")} ${code(str(a.path))}` };
     case "run_command":
       return { icon: ICONS.term, html: code(`$ ${str(a.command)}`, 200) };
+    // (Nom en clair : bulletin.ts dépend de state.ts, qui dépend de ce module.)
+    case "post_note":
+      return { icon: ICONS.note, html: `${t("noteTool")} ${escapeHtml(str(a.note).slice(0, 160))}` };
+    case DELEGATE_TOOL:
+      return { icon: ICONS.agent, html: `${t("delegateTool")} ${escapeHtml(str(a.description) || t("taskUntitled"))}` };
     default: {
       const label = tc.name.replace(/^mcp_/, "").replace(/_/, " › ");
       return { icon: ICONS.plug, html: `MCP ${code(label)}` };

@@ -63,6 +63,7 @@ const s = {
   updates: $<HTMLInputElement>("#s-updates"),
   updateStatus: $("#update-status"),
   maxSteps: $<HTMLInputElement>("#s-max-steps"),
+  maxParallel: $<HTMLInputElement>("#s-max-parallel"),
   permission: $<HTMLSelectElement>("#s-permission"),
   compact: $<HTMLInputElement>("#s-compact"),
   autoContinue: $<HTMLInputElement>("#s-auto-continue"),
@@ -563,6 +564,7 @@ export async function openSettings(tab = "general") {
   s.ttsSpeed.value = String(st.ttsSpeed ?? 1);
   s.timeout.value = String(st.commandTimeout);
   s.maxSteps.value = String(st.maxSteps);
+  s.maxParallel.value = String(st.maxParallelRuns || 4);
   s.permission.value = st.defaultPermission ?? "acceptEdits";
   s.compact.value = String(st.autoCompactPercent);
   s.autoContinue.checked = st.autoContinue;
@@ -686,6 +688,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     ttsSpeed: Math.min(2, Math.max(0.5, Number(s.ttsSpeed.value) || 1)),
     commandTimeout: Math.max(5, Number(s.timeout.value) || 120),
     maxSteps: Math.max(5, Number(s.maxSteps.value) || 100),
+    maxParallelRuns: Math.min(16, Math.max(1, Math.round(Number(s.maxParallel.value)) || 4)),
     defaultPermission: s.permission.value as Settings["defaultPermission"],
     autoCompactPercent: Math.min(95, Math.max(0, Number(s.compact.value) || 0)),
     autoContinue: s.autoContinue.checked,
