@@ -1,8 +1,8 @@
 # Exécution parallèle de plusieurs agents — document de conception (brouillon v2)
 
-> Statut : **itérations 1 et 2 livrées** (conversations parallèles §6, tâches dans une même
-> conversation §7) — décisions actées (voir §5). L'orchestrateur (option B) et le bulletin
-> partagé restent à faire.
+> Statut : **itérations 1 à 3 livrées** (conversations parallèles §6, tâches dans une même
+> conversation §7, agent principal et sous-agents §8) — décisions actées (voir §5). Le bulletin
+> partagé (option A) reste à faire.
 
 ## Décisions actées (récap)
 
@@ -393,3 +393,51 @@ Modèle **additif** (§1.5, décision §5.1) : `messages[]` inchangé, `Message.
   passent dans la branche (récupérables). Régénérer dans un bloc de tâche relance cette tâche.
 - **Limites connues** : `conv.model`, le mode d'approbation et les extraits de projet
   (`projectCtx`) restent par conversation, partagés par ses tâches.
+## 8. Itération 3 — agent principal et sous-agents (option B, livrée)
+
+Choix validés : **outil de délégation** décidé par le modèle (comme l'outil Agent de Claude
+Code), **l'agent principal attend** ses sous-agents, **carte dans le tour de l'agent principal**,
+**mêmes outils et mêmes approbations** que la conversation, sans délégation imbriquée.
+
+- **Outil `delegate`** (`agent.ts`, `delegateToolDef`) : proposé en mode Code à l'agent principal
+  (jamais en Chat, ni avec un modèle E2EE, ni à un sous-agent), géré par l'application et jamais
+  envoyé au backend. Arguments : `description` (titre court) et `prompt` (consigne complète). Tous
+  les appels `delegate` d'un même tour partent ensemble, en parallèle (au plus `MAX_SUBAGENTS` = 6 ;
+  au-delà, ou consigne vide, l'appel reçoit une erreur). Aucune approbation pour la délégation
+  elle-même : ce sont les actions des sous-agents qui en demandent.
+- **Sous-agent = un `RunState`** avec `sub = { parent, host, rec }` (`run.ts`, `runSubagent`) et
+  `taskId = rec.id` (clé de cache, extraits de projet et approbations propres). Il réutilise la
+  boucle d'agent ; `place`, `apiView`, `lastOwn`, `sysFor`, `redraw` et `repaint` aiguillent vers
+  son propre fil. Il ne voit que sa consigne et ses tours (pas la conversation), avec l'invite
+  système de la conversation plus `SUBAGENT_PROMPT` (travailler seul, relire avant d'écrire,
+  finir par un rapport). Pas de compaction.
+- **Stockage** : le déroulé vit dans l'appel d'outil (`ToolCallRec.subagent: SubagentRec` —
+  titre, statut, modèle, messages, rapport), donc hors de `messages[]` : l'historique de l'agent
+  principal reste valide et ne contient que les rapports (résultats d'outil, tronqués à 30 000
+  caractères). Le champ est conservé tel quel par `storage.rs` (`#[serde(flatten)]`). La
+  consommation des sous-agents est comptée dans `extraUsage`. (`Task.parentTaskId`, réservé, n'est
+  pas utilisé.)
+- **File d'attente** : chaque sous-agent prend une place (`maxParallelRuns`). Pendant l'attente,
+  l'agent principal rend la sienne puis la reprend : pas d'interblocage, même avec une seule place
+  (les sous-agents passent alors l'un après l'autre).
+- **Arrêt** : arrêter l'agent principal (Échap, bouton, panneau) arrête ses sous-agents — Échap
+  vise toujours l'agent principal, même si l'on suit un sous-agent ; arrêter un sous-agent (bouton
+  de sa carte, panneau des tâches) n'arrête que lui — l'agent principal reçoit « n'a pas terminé »
+  avec le rapport partiel et continue.
+- **Refus** : refuser une action d'un sous-agent arrête les autres sous-agents de la délégation et
+  met l'agent principal en pause (« refusé »), comme un refus dans le fil : la main revient à
+  l'utilisateur.
+- **Fil** : chaque appel `delegate` devient une carte `.subagent` (titre, statut, étape en cours,
+  bouton d'arrêt, déroulé repliable avec la consigne et les tours, rapport final). Une approbation
+  demandée par un sous-agent ouvre son déroulé ; le clic est résolu dans le sous-agent de la carte.
+  Pendant qu'un sous-agent travaille, seuls ses messages modifiés sont redessinés dans sa carte
+  (`rerenderSubagent`, une fois par frame) : les boutons des cartes voisines, le déroulé déplié et
+  son défilement restent en place. L'état déplié des cartes survit aux re-rendus (`data-key`).
+- **Panneau des tâches** : les sous-agents y figurent (« conversation › sous-agent »), avec
+  ouvrir (défile jusqu'à la carte) et arrêter ; la barre d'activité de l'agent principal affiche
+  « Sous-agents au travail · n/m terminés ».
+- **Limites connues** : le déroulé et le rapport des sous-agents ne sont ni indexés par la
+  recherche plein texte ni exportés en Markdown (l'export ne montre que l'appel `delegate` et le
+  début de sa consigne, comme pour les autres outils) ; une conversation fermée
+  pendant une délégation affiche ses sous-agents « arrêtés » ; pas de verrou de fichiers entre
+  sous-agents (décision 4 : la consigne leur demande de relire avant d'écrire).
