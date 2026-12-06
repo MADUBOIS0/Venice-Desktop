@@ -15,6 +15,7 @@ import { renderAttachments } from "./attachments";
 import { openSettings } from "./settings-ui";
 import { checkBudget } from "./budget";
 import { locale, onLangChange, t } from "./i18n";
+import { NOTE_TOOL, bulletinClose, bulletinDigest, bulletinNote, bulletinOpen, bulletinTool, noteText, noteToolDef } from "./bulletin";
 
 const MAX_CHAT_STEPS = 15;
 const MAX_AUTO_CONTINUE = 2;
@@ -245,6 +246,15 @@ function repaint(conv: Conversation, run: RunState) {
 
 /** L'agent principal peut-il déléguer ? Mode Code, hors E2EE (pas d'outils), pas de sous-sous-agent. */
 const canDelegate = (conv: Conversation, run: RunState) => conv.kind === "code" && !run.sub && !modelInfo(run.model)?.e2ee;
+
+/** Bulletin partagé : agents du mode Code qui travaillent dans un dossier de projet (hors E2EE). */
+const onBulletin = (conv: Conversation, run: RunState) => conv.kind === "code" && !!conv.workspace && !modelInfo(run.model)?.e2ee;
+
+/** Libellé d'une exécution sur le bulletin : la conversation, puis la tâche ou le sous-agent. */
+const bulletinTitle = (conv: Conversation, run: RunState) => {
+  const own = run.sub ? run.sub.rec.title : run.taskId ? runTitle(run, conv) : "";
+  return own ? `${conv.title} › ${own}` : conv.title;
+};
 
 /** Libellé d'une exécution : le sous-agent, la tâche, sinon la conversation. */
 export function runTitle(run: RunState, conv?: Conversation): string {
@@ -505,6 +515,15 @@ async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools
   const requestId = uid();
   if (run.busy) Object.assign(run.busy, { requestId, msgId: msg.id });
   const messages = toApiMessages(apiView(conv, run, msg), sysFor(conv, run));
+  // Bulletin partagé : ajouté au dernier message de la requête seulement (jamais enregistré), pour
+  // garder intact le début de l'historique (cache de contexte) ; il change à chaque étape.
+  // Autres conversations : rien pour un modèle non privé (leur contenu ne part pas chez un tiers),
+  // sans notes ni bilans en mode « Autonome » (pas d'action déclenchée sans approbation par le
+  // texte d'un autre agent).
+  const others = modelInfo(run.model)?.privacy !== "private" ? "none" : conv.permissionMode === "auto" ? "files" : "full";
+  const digest = onBulletin(conv, run) ? bulletinDigest(run, others) : "";
+  const tail = messages[messages.length - 1];
+  if (digest && tail && (tail.role === "user" || tail.role === "tool")) messages[messages.length - 1] = { ...tail, content: `${tail.content}\n\n${digest}` };
   // Modèle figé au démarrage : jamais changé en cours de route par une autre tâche (E2EE compris).
   const e2ee = !!modelInfo(run.model)?.e2ee;
   setActivity(run, e2ee ? t("verifyingEnclave") : t("sendingRequest"), run.model);
@@ -660,6 +679,15 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       return "stopped";
     }
 
+    // Note sur le bulletin partagé : gérée ici (jamais par le backend), sans approbation.
+    if (tc.name === NOTE_TOOL) {
+      const posted = onBulletin(conv, run) && bulletinNote(run, noteText(tc));
+      tc.status = posted ? "done" : "error";
+      tc.result = t(posted ? "notePosted" : onBulletin(conv, run) ? "noteEmpty" : "noteUnavailable");
+      redraw(run, msg, true);
+      continue;
+    }
+
     // Délégation : géré ici (jamais par le backend). Tous les appels `delegate` du message
     // partent ensemble, en parallèle, au premier d'entre eux.
     if (tc.name === DELEGATE_TOOL) {
@@ -739,6 +767,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       tc.result = t("toolError", { msg: errMsg(e) });
       tc.status = "error";
     }
+    bulletinTool(run, tc);
     redraw(run, msg, true);
   }
   await saveConv(conv);
@@ -955,12 +984,19 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
     tools = [...tools, delegateToolDef()];
     state.risks.set(DELEGATE_TOOL, "read");
   }
+  // Bulletin partagé : outil pour y laisser des notes (l'entrée est ouverte dans le `try`, pour être
+  // toujours fermée par son `finally`).
+  if (onBulletin(conv, run) && tools.length) {
+    tools = [...tools, noteToolDef()];
+    state.risks.set(NOTE_TOOL, "read");
+  }
 
-  repaint(conv, run);
   let outcome: Omit<RunOutcome, "convId"> = { kind: "done", text: () => "", canContinue: false };
   let steps = 0;
   let nudges = 0;
   try {
+    if (onBulletin(conv, run)) bulletinOpen(run, conv.workspace!, bulletinTitle(conv, run));
+    repaint(conv, run);
     for (let step = 1; ; step++) {
       // Arrêtée pendant la préparation ou la file d'attente.
       if (run.busy?.stopped) {
@@ -1043,7 +1079,16 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
     run.activity = null;
     for (const resolve of run.approvals.values()) resolve("deny");
     run.approvals.clear();
-    setTaskStatus(conv, run, outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped");
+    const final = outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped";
+    setTaskStatus(conv, run, final);
+    // Bulletin : l'entrée passe en « terminée » avec son bilan, gardé aussi dans la tâche. Bilan =
+    // la réponse finale (dernier tour, sans appel d'outil) d'une exécution terminée ; aucun sinon
+    // (« je vais réécrire api.ts » laisserait croire aux autres que c'est fait).
+    const lastTurn = [...(run.sub ? run.sub.rec.messages : conv.messages)].reverse().find((m) => run.own.has(m.id) && m.role === "assistant");
+    const answer = final === "done" && lastTurn && !lastTurn.toolCalls?.length ? lastTurn.content : "";
+    const summary = bulletinClose(run, final, answer);
+    const task = run.taskId && !run.sub ? conv.tasks?.find((x) => x.id === run.taskId) : undefined;
+    if (task) task.summary = summary;
     // Dernier message de l'exécution, et fin du fil (ses actions dépendaient de cette exécution).
     const last = lastOwn(conv, run);
     if (last) redraw(run, last, true);

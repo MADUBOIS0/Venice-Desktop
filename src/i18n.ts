@@ -879,6 +879,17 @@ const DICT: Record<string, Entry> = {
   taskSelectTitle: { fr: "Cliquer pour suivre cette tâche (barre d'activité, Échap)", en: "Click to follow this task (activity bar, Escape)" },
   sendAsTaskTitle: { fr: "Envoyer comme nouvelle tâche, en parallèle", en: "Send as a new task, in parallel" },
 
+  // ---------------------------------------------------------------- bulletin partagé
+  noteTool: { fr: "Note au bulletin :", en: "Bulletin note:" },
+  notePosted: { fr: "Note publiée sur le bulletin partagé.", en: "Note posted on the shared bulletin." },
+  noteEmpty: { fr: "Note vide : rien n'a été publié.", en: "Empty note: nothing was posted." },
+  noteUnavailable: {
+    fr: "Bulletin indisponible : il ne concerne que les agents du mode Code dans un dossier de projet.",
+    en: "Bulletin unavailable: it only covers Code mode agents working in a project folder.",
+  },
+  bulletinChanged: { fr: "Modifiés : {files}", en: "Changed: {files}" },
+  bulletinNote: { fr: "Note : {text}", en: "Note: {text}" },
+
   // ---------------------------------------------------------------- sous-agents (délégation)
   delegateTool: { fr: "Délégation :", en: "Delegation:" },
   subagentLabel: { fr: "Sous-agent", en: "Sub-agent" },

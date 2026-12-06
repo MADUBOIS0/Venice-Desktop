@@ -223,6 +223,7 @@ const ICONS: Record<string, string> = {
   edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
   term: '<svg viewBox="0 0 24 24"><path d="m4 17 6-5-6-5M12 19h8"/></svg>',
   plug: '<svg viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/></svg>',
+  note: '<svg viewBox="0 0 24 24"><path d="M5 4h14v12l-4 4H5z"/><path d="M15 20v-4h4M8 9h8M8 13h5"/></svg>',
   agent: '<svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5 6.5 17M12 11.5l5.5 5.5"/></svg>',
 };
 
@@ -264,6 +265,9 @@ export function toolTitle(tc: ToolCallRec): { icon: string; html: string } {
       return { icon: ICONS.edit, html: `${t("editFile")} ${code(str(a.path))}` };
     case "run_command":
       return { icon: ICONS.term, html: code(`$ ${str(a.command)}`, 200) };
+    // (Nom en clair : bulletin.ts dépend de state.ts, qui dépend de ce module.)
+    case "post_note":
+      return { icon: ICONS.note, html: `${t("noteTool")} ${escapeHtml(str(a.note).slice(0, 160))}` };
     case DELEGATE_TOOL:
       return { icon: ICONS.agent, html: `${t("delegateTool")} ${escapeHtml(str(a.description) || t("taskUntitled"))}` };
     default: {

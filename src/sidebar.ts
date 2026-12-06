@@ -8,6 +8,7 @@ import { fillTopModelSelect, icons, toast } from "./ui";
 import { renderChrome, setOpt, updateComposerState } from "./chrome";
 import { renderConversation } from "./thread";
 import { markDeleted, stopRun } from "./run";
+import { bulletinForget } from "./bulletin";
 import { locale, t } from "./i18n";
 
 // ---------------------------------------------------------------- barre latérale
@@ -189,6 +190,8 @@ el.convList.addEventListener("click", async (ev) => {
     // Les exécutions arrêtées (toutes ses tâches) ne doivent pas réenregistrer la conversation supprimée.
     markDeleted(id);
     await Promise.all(runsOf(id).map(stopRun));
+    // Bulletin partagé : ses entrées ne sont plus montrées aux autres agents.
+    bulletinForget(id);
     state.live.delete(id);
     await api.deleteConversation(id);
     if (state.current?.id === id) newChat();

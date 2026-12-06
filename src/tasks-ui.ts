@@ -7,6 +7,7 @@ import { fmtDuration } from "./usage";
 import { currentLang, onLangChange, t } from "./i18n";
 import { openConversation } from "./sidebar";
 import { runTitle, stopAll, stopRun } from "./run";
+import { bulletinEntry } from "./bulletin";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -52,6 +53,23 @@ function metaText(r: RunState) {
 
 const plural = (n: number, one: string, many: string) => (n === 1 ? t(one) : t(many, { n }));
 
+/** Bulletin partagé : fichiers modifiés et dernière note de l'agent. */
+function bulletinHtml(r: RunState) {
+  const e = bulletinEntry(r.id);
+  if (!e || (!e.changed.length && !e.notes.length)) return "";
+  const files = e.changed.length > 3 ? `${e.changed.slice(-3).join(", ")} (+${e.changed.length - 3})` : e.changed.join(", ");
+  const note = e.notes[e.notes.length - 1]?.text;
+  return `<div class="task-bulletin">
+    ${files ? `<div title="${escapeHtml(e.changed.join("\n"))}">${escapeHtml(t("bulletinChanged", { files }))}</div>` : ""}
+    ${note ? `<div class="task-note">${escapeHtml(t("bulletinNote", { text: note }))}</div>` : ""}
+  </div>`;
+}
+
+const bulletinSig = (r: RunState) => {
+  const e = bulletinEntry(r.id);
+  return e ? String(e.rev) : "";
+};
+
 function rowHtml(r: RunState) {
   const id = escapeHtml(r.id);
   const waiting = isWaiting(r);
@@ -75,6 +93,7 @@ function rowHtml(r: RunState) {
     <div class="task-main">
       <div class="task-head"><span class="task-title">${escapeHtml(titleOf(r))}</span><span class="task-kind">${escapeHtml(t(kindOf(r.convId)))}</span>${status}</div>
       ${phase ? `<div class="task-phase">${phase}</div>` : ""}
+      ${bulletinHtml(r)}
       <div class="task-meta" data-meta>${escapeHtml(metaText(r))}</div>
     </div>
     <div class="task-actions">
@@ -98,7 +117,7 @@ function renderPanel(runs: RunState[]) {
     currentLang(),
     armed,
     state.current?.id ?? "",
-    ...runs.map((r) => [r.id, r.queued, r.approvals.size, r.activity?.phase, r.activity?.detail, titleOf(r), kindOf(r.convId)].join("\u0001")),
+    ...runs.map((r) => [r.id, r.queued, r.approvals.size, r.activity?.phase, r.activity?.detail, titleOf(r), kindOf(r.convId), bulletinSig(r)].join("\u0001")),
   ].join("\u0002");
   if (sig === lastSig) {
     // Rien n'a changé hormis le temps : on ne touche qu'aux durées (les clics restent fiables).
@@ -201,6 +220,7 @@ window.addEventListener("resize", () => {
   if (!panel.hidden) placePanel();
 });
 window.addEventListener("venice:runs", renderTasks);
+window.addEventListener("venice:bulletin", renderTasks);
 onLangChange(() => {
   lastSig = "";
   renderTasks();
