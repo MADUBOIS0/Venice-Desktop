@@ -1,6 +1,6 @@
 // Envoi des messages et boucle d'agent : streaming, outils, approbations, contexte et consommation.
 import { api, type ApiMessage, type Conversation, type ImageRequest, type Message, type ModelInfo, type ToolCallRec, type Usage } from "./api";
-import { COMPACT_PROMPT, looksUnfinished, toApiMessages, toolLabel } from "./agent";
+import { COMPACT_PROMPT, DELEGATE_TOOL, MAX_SUBAGENTS, SUBAGENT_PROMPT, delegateToolDef, looksUnfinished, toApiMessages, toolLabel } from "./agent";
 import { addUsage, contextTokens, conversationUsage, fmtCost, fmtDuration, fmtTokens, today, usageOf } from "./usage";
 import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
@@ -10,7 +10,7 @@ import { activeRuns, el, errMsg, maxContext, modelInfo, newRun, opts, projectKey
 import { autoGrow, autoModel, modelsOf, modelTitle, toast } from "./ui";
 import { refreshConvs, renderSidebar } from "./sidebar";
 import { loadInstructions, renderChrome, toggleWsMenu, updateComposerState } from "./chrome";
-import { guessRisk, renderConversation, rerenderMessage, scrollBottom } from "./thread";
+import { guessRisk, renderConversation, rerenderMessage, rerenderSubagent, scrollBottom } from "./thread";
 import { renderAttachments } from "./attachments";
 import { openSettings } from "./settings-ui";
 import { checkBudget } from "./budget";
@@ -190,6 +190,12 @@ function startRun(conv: Conversation): RunState {
  * suivis de leurs résultats) même quand plusieurs tâches écrivent en même temps.
  */
 function place(conv: Conversation, run: RunState, msg: Message) {
+  // Sous-agent : son déroulé vit dans l'appel `delegate`, hors du fil.
+  if (run.sub) {
+    run.sub.rec.messages.push(msg);
+    run.own.add(msg.id);
+    return;
+  }
   if (run.taskId) msg.taskId = run.taskId;
   let i = conv.messages.length - 1;
   while (i >= 0 && !run.own.has(conv.messages[i].id)) i--;
@@ -199,12 +205,15 @@ function place(conv: Conversation, run: RunState, msg: Message) {
 
 /** Dernier message produit par une exécution. */
 function lastOwn(conv: Conversation, run: RunState): Message | undefined {
+  if (run.sub) return run.sub.rec.messages[run.sub.rec.messages.length - 1];
   for (let i = conv.messages.length - 1; i >= 0; i--) if (run.own.has(conv.messages[i].id)) return conv.messages[i];
   return undefined;
 }
 
 /** Fil vu par une exécution : son contexte de départ et ses propres messages (compaction recalée). */
 function apiView(conv: Conversation, run: RunState, exclude?: Message): Conversation {
+  // Sous-agent : sa consigne et ses tours seulement (il ne voit pas la conversation).
+  if (run.sub) return { ...conv, messages: run.sub.rec.messages.filter((m) => m !== exclude), compaction: undefined, tasks: undefined };
   const keep = (m: Message) => m !== exclude && (run.context.has(m.id) || run.own.has(m.id));
   const messages = conv.messages.filter(keep);
   const compaction = conv.compaction && { ...conv.compaction, upto: conv.messages.slice(0, conv.compaction.upto).filter(keep).length };
@@ -220,8 +229,26 @@ const pkey = (run: RunState) => projectKey(run.convId, run.taskId);
  */
 const cacheKeyOf = (conv: Conversation, run: RunState) => (run.taskId ? `${conv.id}:${run.taskId}` : conv.id);
 
-/** Libellé d'une exécution : la tâche, sinon la conversation. */
+/** Invite système d'une exécution (consignes du sous-agent en plus pour un sous-agent). */
+const sysFor = (conv: Conversation, run: RunState) =>
+  run.sub ? `${sysPrompt(conv, pkey(run))}\n\n${SUBAGENT_PROMPT}` : sysPrompt(conv, pkey(run));
+
+/** Redessine un message d'une exécution ; pour un sous-agent, ce message dans sa carte. */
+const redraw = (run: RunState, msg: Message, force = false) =>
+  run.sub ? rerenderSubagent(run.sub.host, run.sub.rec, msg, force) : rerenderMessage(msg, force);
+
+/** Redessine tout ce qu'affiche une exécution (le fil, ou la carte d'un sous-agent). */
+function repaint(conv: Conversation, run: RunState) {
+  if (run.sub) rerenderSubagent(run.sub.host, run.sub.rec, undefined, true);
+  else if (shown(conv)) renderConversation();
+}
+
+/** L'agent principal peut-il déléguer ? Mode Code, hors E2EE (pas d'outils), pas de sous-sous-agent. */
+const canDelegate = (conv: Conversation, run: RunState) => conv.kind === "code" && !run.sub && !modelInfo(run.model)?.e2ee;
+
+/** Libellé d'une exécution : le sous-agent, la tâche, sinon la conversation. */
 export function runTitle(run: RunState, conv?: Conversation): string {
+  if (run.sub) return run.sub.rec.title;
   const task = run.taskId ? conv?.tasks?.find((x) => x.id === run.taskId) : undefined;
   return task?.title ?? conv?.title ?? "";
 }
@@ -288,9 +315,10 @@ function beginRun(conv: Conversation) {
 function endRun(conv: Conversation, run: RunState) {
   state.runs.delete(run.id);
   if (state.selectedRun.get(conv.id) === run.id) state.selectedRun.delete(conv.id);
-  if (run.lastRun) state.lastRuns.set(conv.id, run.lastRun);
+  // Sous-agent : son bilan va à l'agent principal (carte, rapport), pas à la barre d'activité.
+  if (run.lastRun && !run.sub) state.lastRuns.set(conv.id, run.lastRun);
   // Arrière-plan : autre conversation, ou autre tâche de la conversation affichée.
-  if (run.lastRun && (!shown(conv) || run.taskId || runsOf(conv.id).length)) {
+  if (run.lastRun && !run.sub && (!shown(conv) || run.taskId || runsOf(conv.id).length)) {
     const text = run.lastRun.text();
     toast(t("bgRunDone", { title: runTitle(run, conv), text }), run.lastRun.kind === "error");
   }
@@ -430,7 +458,7 @@ function recordUsage(conv: Conversation, model: string, u: Usage, extra: boolean
 async function compact(conv: Conversation, run: RunState) {
   setActivity(run, t("compactingContext"), t("compactionDetail"));
   const upto = conv.messages.length;
-  const messages: ApiMessage[] = toApiMessages(conv, sysPrompt(conv, pkey(run)));
+  const messages: ApiMessage[] = toApiMessages(conv, sysFor(conv, run));
   if (messages[messages.length - 1]?.role === "tool") messages.push({ role: "assistant", content: "(Pause.)" });
   messages.push({ role: "user", content: COMPACT_PROMPT() });
   let summary = "";
@@ -458,7 +486,8 @@ async function compact(conv: Conversation, run: RunState) {
 const shouldCompact = (conv: Conversation, run: RunState) => {
   const pctLimit = state.settings.autoCompactPercent;
   const max = maxContext(run.model);
-  if (!pctLimit || !max || conv.messages.length < 4) return false;
+  // Sous-agent : contexte court et propre, jamais compacté (le résumé porterait sur le fil principal).
+  if (!pctLimit || !max || conv.messages.length < 4 || run.sub) return false;
   // Plusieurs tâches en cours : pas de compaction (leurs blocs sont inachevés).
   if (runsOf(conv.id).length > 1) return false;
   // Le bloc de l'exécution doit finir le fil : sinon ses prochains messages, insérés avant les
@@ -475,7 +504,7 @@ const shouldCompact = (conv: Conversation, run: RunState) => {
 async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools: Awaited<ReturnType<typeof api.toolDefinitions>>): Promise<boolean> {
   const requestId = uid();
   if (run.busy) Object.assign(run.busy, { requestId, msgId: msg.id });
-  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv, pkey(run)));
+  const messages = toApiMessages(apiView(conv, run, msg), sysFor(conv, run));
   // Modèle figé au démarrage : jamais changé en cours de route par une autre tâche (E2EE compris).
   const e2ee = !!modelInfo(run.model)?.e2ee;
   setActivity(run, e2ee ? t("verifyingEnclave") : t("sendingRequest"), run.model);
@@ -516,7 +545,8 @@ async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools
             break;
           case "usage":
             msg.usage = usageOf(ev);
-            recordUsage(conv, run.model, msg.usage, false);
+            // Un sous-agent n'écrit pas dans le fil : sa consommation est comptée à part.
+            recordUsage(conv, run.model, msg.usage, !!run.sub);
             break;
           case "toolCalls":
             msg.toolCalls = ev.calls.map((c) => ({ ...c, status: "queued" as const }));
@@ -538,7 +568,7 @@ async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools
             }
             break;
         }
-        rerenderMessage(msg);
+        redraw(run, msg);
         if (ev.type === "usage") renderUsage();
       },
     );
@@ -613,6 +643,7 @@ function waitApproval(run: RunState, tc: ToolCallRec): Promise<"allow" | "always
 async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Promise<"ok" | "denied" | "stopped"> {
   const ctx = toolCtx(conv, pkey(run));
   const calls = msg.toolCalls ?? [];
+  let delegation: Promise<boolean> | null = null;
   for (let i = 0; i < calls.length; i++) {
     const tc = calls[i];
     const skipRest = (reason: string) => {
@@ -622,11 +653,30 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
           rest.result ??= reason;
         }
       }
-      rerenderMessage(msg, true);
+      redraw(run, msg, true);
     };
     if (run.busy?.stopped) {
       skipRest(t("notExecutedStopped"));
       return "stopped";
+    }
+
+    // Délégation : géré ici (jamais par le backend). Tous les appels `delegate` du message
+    // partent ensemble, en parallèle, au premier d'entre eux.
+    if (tc.name === DELEGATE_TOOL) {
+      if (!canDelegate(conv, run)) {
+        tc.status = "error";
+        tc.result = t(run.sub ? "delegateUnavailable" : "delegateNotOffered");
+        redraw(run, msg, true);
+        continue;
+      }
+      if (!delegation) delegation = runDelegation(conv, run, msg, calls.slice(i).filter((c) => c.name === DELEGATE_TOOL));
+      // Action refusée dans un sous-agent : comme un refus ailleurs, tout s'arrête et la main
+      // revient à l'utilisateur.
+      if (await delegation) {
+        skipRest(t("notExecutedDenied"));
+        return run.busy?.stopped ? "stopped" : "denied";
+      }
+      continue;
     }
 
     // Décision d'approbation prise par le backend, qui la revérifie à l'exécution : un appel
@@ -646,12 +696,12 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
           // Modification impossible (texte introuvable…) : on renvoie l'erreur au modèle sans déranger l'utilisateur.
           tc.status = "error";
           tc.result = t("toolError", { msg: errMsg(e) });
-          rerenderMessage(msg, true);
+          redraw(run, msg, true);
           continue;
         }
       }
       tc.status = "pending";
-      rerenderMessage(msg, true);
+      redraw(run, msg, true);
       if (shown(conv)) scrollBottom();
       setActivity(run, t("awaitingYourApproval"), toolLabel(tc));
       notifyAttention(conv);
@@ -676,7 +726,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
     }
 
     tc.status = "running";
-    rerenderMessage(msg, true);
+    redraw(run, msg, true);
     setActivity(run, t("executing"), toolLabel(tc));
     const requestId = uid();
     if (run.busy) Object.assign(run.busy, { requestId, msgId: msg.id });
@@ -689,7 +739,7 @@ async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Pr
       tc.result = t("toolError", { msg: errMsg(e) });
       tc.status = "error";
     }
-    rerenderMessage(msg, true);
+    redraw(run, msg, true);
   }
   await saveConv(conv);
   renderUsage();
@@ -703,6 +753,133 @@ function notifyAttention(conv: Conversation) {
   if (document.hasFocus()) return;
   document.title = t("approvalRequiredTitle");
   window.addEventListener("focus", () => (document.title = "Venice Desktop"), { once: true });
+}
+
+// ---------------------------------------------------------------- délégation (sous-agents)
+
+/** Rapport renvoyé à l'agent principal : au-delà, il est tronqué. */
+const MAX_REPORT_CHARS = 30_000;
+
+const argsOf = (tc: ToolCallRec): Record<string, unknown> => {
+  try {
+    const v = JSON.parse(tc.arguments || "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+};
+
+/**
+ * Lance en parallèle les sous-agents demandés par un tour de l'agent principal et attend qu'ils
+ * aient tous fini. Pendant l'attente, l'agent principal rend sa place dans la file : ses
+ * sous-agents peuvent donc toujours démarrer, même avec une seule exécution simultanée.
+ * Renvoie vrai si l'utilisateur a refusé une action d'un sous-agent (les autres sont alors arrêtés).
+ */
+async function runDelegation(conv: Conversation, lead: RunState, host: Message, calls: ToolCallRec[]): Promise<boolean> {
+  const subs: ToolCallRec[] = [];
+  for (const tc of calls) {
+    const a = argsOf(tc);
+    const prompt = typeof a.prompt === "string" ? a.prompt.trim() : "";
+    const title = (typeof a.description === "string" && a.description.trim()) || prompt;
+    if (subs.length >= MAX_SUBAGENTS) {
+      tc.status = "error";
+      tc.result = t("delegateTooMany", { n: MAX_SUBAGENTS });
+    } else if (!prompt) {
+      tc.status = "error";
+      tc.result = t("delegateMissingPrompt");
+    } else {
+      const now = Date.now();
+      tc.status = "running";
+      tc.subagent = {
+        id: uid(),
+        title: title.replace(/\s+/g, " ").trim().slice(0, 60),
+        status: "queued",
+        model: lead.model,
+        startedAt: now,
+        messages: [{ id: uid(), role: "user", content: prompt, createdAt: now }],
+      };
+      subs.push(tc);
+    }
+  }
+  redraw(lead, host, true);
+  if (!subs.length) return false;
+  let done = 0;
+  let denied = false;
+  const progress = () => setActivity(lead, t("subagentsWorking"), t("subagentsProgress", { done, n: subs.length }));
+  progress();
+  releaseSlot();
+  try {
+    await Promise.all(
+      subs.map(async (tc) => {
+        if (await runSubagent(conv, lead, host, tc)) denied = true;
+        done++;
+        progress();
+      }),
+    );
+  } finally {
+    // L'agent principal reprend une place (sans attendre s'il a été arrêté : il va se terminer).
+    if (lead.busy?.stopped) running++;
+    else await acquireSlot(lead);
+  }
+  await saveConv(conv);
+  return denied;
+}
+
+/**
+ * Exécute un sous-agent jusqu'à son rapport, puis le renvoie comme résultat de l'appel `delegate`.
+ * Renvoie vrai si l'utilisateur a refusé l'une de ses actions.
+ */
+async function runSubagent(conv: Conversation, lead: RunState, host: Message, tc: ToolCallRec): Promise<boolean> {
+  const rec = tc.subagent!;
+  const run = newRun(conv.id, rec.id);
+  run.sub = { parent: lead, host, rec };
+  run.model = lead.model;
+  run.own.add(rec.messages[0].id);
+  const maxSteps = Math.max(5, state.settings.maxSteps || 100);
+  const t0 = Date.now();
+  run.busy = { requestId: "", msgId: "", stopped: !!lead.busy?.stopped };
+  run.activity = { phase: t("preparing"), since: t0, runStart: t0, step: 1, maxSteps };
+  beginRun(conv);
+  redraw(run, host, true);
+  try {
+    await acquireSlot(run);
+    try {
+      rec.status = "running";
+      const started = Date.now();
+      Object.assign(run.activity ?? {}, { phase: t("preparing"), detail: undefined, since: started, runStart: started });
+      redraw(run, host, true);
+      await agentLoop(conv, run, maxSteps, started);
+    } finally {
+      releaseSlot();
+    }
+  } catch (e) {
+    run.lastRun = { kind: "error", text: () => errMsg(e), canContinue: false, convId: conv.id };
+  } finally {
+    run.busy = null;
+    run.activity = null;
+    state.projectCtx.delete(pkey(run));
+  }
+  // Bilan enregistré avant de retirer l'exécution : la carte passe directement à son statut final.
+  const kind = run.lastRun?.kind ?? "error";
+  // Rapport : la dernière réponse. Terminé, c'est le dernier tour (vide = pas de rapport, pas un
+  // message intermédiaire) ; interrompu, le dernier texte écrit sert de rapport partiel.
+  const lastText = (m: Message) => m.role === "assistant" && (kind !== "done" || !!m.content.trim());
+  const answer = [...rec.messages].reverse().find(lastText)?.content.trim() ?? "";
+  const report = answer.length > MAX_REPORT_CHARS ? `${answer.slice(0, MAX_REPORT_CHARS)}\n${t("histTruncated")}` : answer;
+  rec.status = kind === "done" ? "done" : kind === "error" ? "error" : "stopped";
+  rec.endedAt = Date.now();
+  rec.report = answer || undefined;
+  tc.status = kind === "done" ? "done" : "error";
+  tc.result =
+    kind === "done"
+      ? report || t("subagentNoReport")
+      : `${t("subagentEndedEarly", { status: run.lastRun?.text() ?? t("unknown") })}${report ? `\n\n${report}` : ""}`;
+  endRun(conv, run);
+  redraw(lead, host, true);
+  if (kind !== "denied") return false;
+  // Refus : les autres sous-agents de la délégation s'arrêtent aussi.
+  for (const r of activeRuns()) if (r.sub?.parent === lead) void stopRun(r);
+  return true;
 }
 
 export async function runAgent() {
@@ -748,7 +925,10 @@ export async function runAgent() {
 async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, runStart: number) {
   if (conv.projectId && findProject(conv.projectId)?.files.length) {
     // Gros projets : seuls les extraits pertinents pour la dernière question sont joints.
-    const question = [...conv.messages].reverse().find((m) => run.own.has(m.id) && m.role === "user" && !m.auto)?.content ?? "";
+    // (Sous-agent : sa consigne.)
+    const question = run.sub
+      ? (run.sub.rec.messages[0]?.content ?? "")
+      : ([...conv.messages].reverse().find((m) => run.own.has(m.id) && m.role === "user" && !m.auto)?.content ?? "");
     setActivity(run, t("searchingProjectFiles"));
     try {
       // Modèle E2EE : pas de recherche sémantique (la question partirait en clair).
@@ -770,8 +950,13 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
   } catch (e) {
     toast(`${t("toolsUnavailable")} ${errMsg(e)}`, true);
   }
+  // Agent principal : il peut confier des parties du travail à des sous-agents.
+  if (tools.length && canDelegate(conv, run)) {
+    tools = [...tools, delegateToolDef()];
+    state.risks.set(DELEGATE_TOOL, "read");
+  }
 
-  if (shown(conv)) renderConversation();
+  repaint(conv, run);
   let outcome: Omit<RunOutcome, "convId"> = { kind: "done", text: () => "", canContinue: false };
   let steps = 0;
   let nudges = 0;
@@ -791,7 +976,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
       if (shouldCompact(conv, run)) {
         try {
           await compact(conv, run);
-          if (shown(conv)) renderConversation();
+          repaint(conv, run);
         } catch (e) {
           toast(`${t("autoCompactFailed")} ${errMsg(e)}`, true);
         }
@@ -799,7 +984,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
       const msg: Message = { id: uid(), role: "assistant", content: "", model: run.model, createdAt: Date.now() };
       place(conv, run, msg);
       if (run.busy) run.busy.msgId = msg.id;
-      rerenderMessage(msg, true);
+      redraw(run, msg, true);
       // Comparaison : le second modèle répond à la même question, en parallèle (sans outils).
       const cmp = step === 1 && conv.kind === "chat" && conv.compareModel && conv.compareModel !== run.model ? streamCompare(conv, run, msg, conv.compareModel) : null;
       const ok = await streamTurn(conv, run, msg, tools);
@@ -807,7 +992,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
       if (!msg.content && !msg.reasoning && !msg.toolCalls?.length && !msg.error && !msg.cancelled) {
         msg.error = t("emptyReply");
       }
-      rerenderMessage(msg, true);
+      redraw(run, msg, true);
       await saveConv(conv);
       renderUsage();
       if (!ok) {
@@ -824,7 +1009,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
         if (conv.kind === "code" && state.settings.autoContinue && nudges < MAX_AUTO_CONTINUE && looksUnfinished(msg.content)) {
           nudges++;
           place(conv, run, { id: uid(), role: "user", content: AUTO_CONTINUE_TEXT(), createdAt: Date.now(), auto: true });
-          if (shown(conv)) renderConversation();
+          repaint(conv, run);
           continue;
         }
         break;
@@ -852,6 +1037,8 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
       outcome.text = () => `${base()} (${fmtDuration(elapsedMs)}, ${stepsText()})`;
     }
     run.lastRun = { ...outcome, convId: conv.id, taskId: run.taskId };
+    // Sous-agent : statut final enregistré avant la fin de l'exécution (carte et sauvegarde justes).
+    if (run.sub) run.sub.rec.status = outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped";
     run.busy = null;
     run.activity = null;
     for (const resolve of run.approvals.values()) resolve("deny");
@@ -859,9 +1046,9 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
     setTaskStatus(conv, run, outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped");
     // Dernier message de l'exécution, et fin du fil (ses actions dépendaient de cette exécution).
     const last = lastOwn(conv, run);
-    if (last) rerenderMessage(last, true);
+    if (last) redraw(run, last, true);
     const end = conv.messages[conv.messages.length - 1];
-    if (end && end !== last) rerenderMessage(end, true);
+    if (end && end !== last && !run.sub) rerenderMessage(end, true);
     updateComposerState();
     renderActivity();
     renderSidebar();
@@ -1070,7 +1257,8 @@ export async function runTransform(op: ImageOp, src: string, prompt = ""): Promi
 /** Arrête l'exécution de la conversation affichée (Échap, bouton d'arrêt). */
 export async function stop() {
   const run = state.current ? runFor(state.current.id) : undefined;
-  if (run) await stopRun(run);
+  // Sous-agent suivi : Échap arrête son agent principal, donc tout l'ensemble.
+  if (run) await stopRun(run.sub?.parent ?? run);
 }
 
 /** Arrête une exécution, affichée ou non (panneau des tâches, suppression de conversation). */
@@ -1078,6 +1266,8 @@ export async function stopRun(run: RunState) {
   const b = run.busy;
   if (!b) return;
   b.stopped = true;
+  // Arrêter un agent principal arrête aussi ses sous-agents.
+  for (const r of activeRuns()) if (r.sub?.parent === run) void stopRun(r);
   for (const resolve of [...run.approvals.values()]) resolve("deny");
   // En file d'attente : on la laisse passer, elle constate l'arrêt et se termine aussitôt.
   const i = waiting.findIndex((w) => w.run === run);

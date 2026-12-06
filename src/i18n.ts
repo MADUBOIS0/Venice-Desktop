@@ -879,6 +879,28 @@ const DICT: Record<string, Entry> = {
   taskSelectTitle: { fr: "Cliquer pour suivre cette tâche (barre d'activité, Échap)", en: "Click to follow this task (activity bar, Escape)" },
   sendAsTaskTitle: { fr: "Envoyer comme nouvelle tâche, en parallèle", en: "Send as a new task, in parallel" },
 
+  // ---------------------------------------------------------------- sous-agents (délégation)
+  delegateTool: { fr: "Délégation :", en: "Delegation:" },
+  subagentLabel: { fr: "Sous-agent", en: "Sub-agent" },
+  subagentBrief: { fr: "Consigne", en: "Brief" },
+  subagentReport: { fr: "Rapport", en: "Report" },
+  subagentTranscript: { fr: "Déroulé ({n} tours)", en: "Transcript ({n} turns)" },
+  subagentStop: { fr: "Arrêter ce sous-agent", en: "Stop this sub-agent" },
+  subagentsWorking: { fr: "Sous-agents au travail", en: "Sub-agents working" },
+  subagentsProgress: { fr: "{done}/{n} terminés", en: "{done}/{n} finished" },
+  subagentNoReport: { fr: "Le sous-agent a terminé sans rapport.", en: "The sub-agent finished without a report." },
+  subagentEndedEarly: { fr: "Le sous-agent n'a pas terminé : {status}.", en: "The sub-agent did not finish: {status}." },
+  delegateTooMany: {
+    fr: "Pas lancé : {n} sous-agents au plus par tour. Relancez cette délégation au tour suivant si elle est toujours utile.",
+    en: "Not started: at most {n} sub-agents per turn. Delegate this again in the next turn if it is still needed.",
+  },
+  delegateMissingPrompt: { fr: "Pas lancé : la consigne (« prompt ») est vide.", en: "Not started: the brief (\"prompt\") is empty." },
+  delegateNotOffered: {
+    fr: "Délégation indisponible : elle n'est proposée qu'en mode Code, avec un modèle qui accepte les outils.",
+    en: "Delegation unavailable: it is only offered in Code mode, with a model that supports tools.",
+  },
+  delegateUnavailable: { fr: "Délégation indisponible : un sous-agent ne peut pas lancer d'autres sous-agents.", en: "Delegation unavailable: a sub-agent cannot start other sub-agents." },
+
   // ---------------------------------------------------------------- run.ts
   autoContinueText: { fr: "Continue : exécute directement les actions annoncées avec les outils, sans les décrire.", en: "Continue: directly execute the announced actions with the tools, without describing them." },
   stepShort: { fr: "étape", en: "step" },

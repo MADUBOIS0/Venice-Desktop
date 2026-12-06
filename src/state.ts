@@ -1,5 +1,5 @@
 // État partagé de l'interface : éléments du DOM, conversation ouverte, brouillon et options effectives.
-import type { ConversationSummary, Conversation, InstructionFile, Kind, McpServerStatus, MediaMode, ModelInfo, PermissionMode, ProjectContext, Risk, Settings, Task, TextFile, ToolContext, UpdateInfo } from "./api";
+import type { ConversationSummary, Conversation, InstructionFile, Kind, McpServerStatus, MediaMode, Message, ModelInfo, PermissionMode, ProjectContext, Risk, Settings, SubagentRec, Task, TextFile, ToolContext, UpdateInfo } from "./api";
 import { systemPrompt, type Platform } from "./agent";
 import { parseRemote } from "./ssh-ui";
 import { findProject, projectChars } from "./projects-ui";
@@ -121,6 +121,11 @@ export interface RunState {
    * exécutions alors en cours (une tâche ne voit pas le travail inachevé des autres).
    */
   context: Set<string>;
+  /**
+   * Sous-agent lancé par l'outil `delegate` : son agent principal, le message qui porte l'appel
+   * (redessiné à chaque changement) et l'enregistrement où vit son déroulé. `taskId` = `rec.id`.
+   */
+  sub?: { parent: RunState; host: Message; rec: SubagentRec };
 }
 
 /** Décision d'approbation d'un outil, en attente de choix dans une carte. */
@@ -142,7 +147,8 @@ export const runsOf = (convId: string): RunState[] =>
 export const runFor = (convId: string): RunState | undefined => {
   const runs = runsOf(convId);
   const sel = state.selectedRun.get(convId);
-  return runs.find((r) => r.id === sel) ?? runs[runs.length - 1];
+  // Par défaut, un agent principal plutôt qu'un de ses sous-agents.
+  return runs.find((r) => r.id === sel) ?? runs.filter((r) => !r.sub).pop() ?? runs[runs.length - 1];
 };
 
 /** Exécution d'une tâche précise (undefined = fil principal), si elle tourne. */

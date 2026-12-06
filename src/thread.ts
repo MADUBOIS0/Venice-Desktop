@@ -1,6 +1,6 @@
 // Fil de la conversation : accueil, rendu des messages, édition et régénération.
-import { INIT_AGENTS_PROMPT, toolCardHtml } from "./agent";
-import { api, type Citation, type Conversation, type Message, type Risk } from "./api";
+import { AGENT_ICON, INIT_AGENTS_PROMPT, toolCardHtml } from "./agent";
+import { api, type Citation, type Conversation, type Message, type Risk, type SubagentRec, type ToolCallRec } from "./api";
 import { escapeHtml, renderMarkdown, safeImageSrc } from "./markdown";
 import { openSshDialog, workspaceLabel } from "./ssh-ui";
 import { findProject, openProjectDialog, projectChars } from "./projects-ui";
@@ -95,7 +95,8 @@ function projectBanner(): string {
     <button class="btn-ghost sm" data-edit-project>${t("edit")}</button></div>`;
 }
 
-function messageHtml(m: Message, next: Message | undefined): string {
+/** `nested` : message du déroulé d'un sous-agent (dans sa carte), sans actions. */
+function messageHtml(m: Message, next: Message | undefined, nested = false): string {
   // Identifiants et images viennent du stockage ou d'imports : toujours échappés / validés.
   const id = escapeHtml(String(m.id));
   if (m.role === "user" && m.auto) {
@@ -122,7 +123,9 @@ function messageHtml(m: Message, next: Message | undefined): string {
   const reasoning = m.reasoning
     ? `<details class="reasoning"${streaming && !m.content ? " open" : ""}><summary>${t("reasoning")}</summary><div class="md">${renderMarkdown(m.reasoning)}</div></details>`
     : "";
-  const tools = (m.toolCalls ?? []).map((tc) => toolCardHtml(tc, state.risks.get(tc.name) ?? guessRisk(tc.name))).join("");
+  const tools = (m.toolCalls ?? [])
+    .map((tc) => (tc.subagent ? subagentCardHtml(tc, tc.subagent) : toolCardHtml(tc, state.risks.get(tc.name) ?? guessRisk(tc.name))))
+    .join("");
   const generated = (m.generated ?? [])
     .map((raw, i) => {
       const src = safeImageSrc(raw);
@@ -137,14 +140,15 @@ function messageHtml(m: Message, next: Message | undefined): string {
   const meta = [m.model, m.e2ee ? `🔐 ${t("e2eeEncrypted")}` : "", m.usage ? `${m.usage.promptTokens} → ${m.usage.completionTokens} ${t("tokensWord")}` : "", m.seed != null ? `${t("seedWord")} ${m.seed}` : "", m.blurred ? t("safeModeBlurred") : "", m.cancelled ? t("interrupted") : ""]
     .filter(Boolean)
     .join(" · ");
+  // (Déroulé d'un sous-agent : pas de « Réessayer », le message n'est pas dans le fil.)
   const error = m.error
-    ? `<div class="msg-error">${escapeHtml(m.error)} <button class="btn-ghost sm" data-act="retry">${t("retry")}</button></div>`
+    ? `<div class="msg-error">${escapeHtml(m.error)}${nested ? "" : ` <button class="btn-ghost sm" data-act="retry">${t("retry")}</button>`}</div>`
     : "";
   const endOfTurn = !next || next.role === "user";
   // Pendant l'exécution, le dernier message n'a pas encore d'actions (copier, régénérer…).
   const speaking = speakingId() === m.id;
   const canSpeak = isVenice() && !m.generated?.length && !m.media && !!m.content.trim();
-  const actions = streaming || !endOfTurn || (state.busy && !next)
+  const actions = nested || streaming || !endOfTurn || (state.busy && !next)
     ? ""
     : `<div class="msg-actions">
         ${m.generated?.length || m.media ? "" : `<button class="icon-btn sm" data-act="copy" title="${t("copy")}">${icons.copy}</button>`}
@@ -154,9 +158,146 @@ function messageHtml(m: Message, next: Message | undefined): string {
         <span class="meta">${escapeHtml(meta)}</span>
       </div>`;
   const main = `${reasoning}${body ? `<div class="md">${body}</div>` : ""}${generated ? `<div class="gen-images">${generated}</div>` : ""}${m.media ? mediaHtml(m) : ""}${sourcesHtml(m.citations)}${tools ? `<div class="tools">${tools}</div>` : ""}${error}`;
-  return `<div class="msg assistant${streaming ? " streaming" : ""}" data-id="${id}">
+  return `<div class="msg assistant${streaming ? " streaming" : ""}${nested ? " nested" : ""}" data-id="${id}">
     ${m.compare ? compareHtml(m, main, streaming) : main}${actions}
   </div>`;
+}
+
+// ---------------------------------------------------------------- sous-agents
+
+/** Statut affiché d'un sous-agent : celui de son exécution s'il tourne, sinon celui enregistré. */
+function subagentStatus(rec: SubagentRec): string {
+  const run = state.current ? runOfTask(state.current.id, rec.id) : undefined;
+  if (run) return run.approvals.size ? "waiting" : run.queued ? "queued" : "running";
+  const s: string = rec.status;
+  if (s === "running" || s === "waiting" || s === "queued") return "stopped";
+  return s === "stopped" || s === "error" ? s : "done";
+}
+
+const isActive = (status: string) => status === "running" || status === "waiting" || status === "queued";
+
+function subagentHeadHtml(rec: SubagentRec): string {
+  const status = subagentStatus(rec);
+  return `<div class="subagent-head" data-status="${status}">
+    ${AGENT_ICON}
+    <span class="subagent-label">${escapeHtml(t("subagentLabel"))}</span>
+    <span class="subagent-title">${escapeHtml(rec.title || t("taskUntitled"))}</span>
+    <span class="subagent-status">${escapeHtml(t(TASK_STATUS_KEY[status] ?? "taskStatusDone"))}</span>
+    ${isActive(status) ? `<button type="button" class="icon-btn sm" data-subagent-stop title="${escapeHtml(t("subagentStop"))}" aria-label="${escapeHtml(t("subagentStop"))}">${icons.stop}</button>` : ""}
+  </div>`;
+}
+
+/** Étape en cours d'un sous-agent actif (phase et détail de son activité). */
+function subagentActivity(rec: SubagentRec): string {
+  const a = state.current ? runOfTask(state.current.id, rec.id)?.activity : undefined;
+  return a ? [a.phase, a.detail].filter(Boolean).join(" · ") : "";
+}
+
+/**
+ * Carte d'un sous-agent dans le tour de l'agent principal : titre, statut, arrêt, étape en cours,
+ * déroulé repliable (consigne puis tours) et rapport final. Une approbation en attente ouvre le
+ * déroulé, où se trouve sa carte.
+ */
+function subagentCardHtml(tc: ToolCallRec, rec: SubagentRec): string {
+  const id = escapeHtml(rec.id);
+  const status = subagentStatus(rec);
+  const log = rec.messages.slice(1);
+  const steps = log.filter((m) => m.role === "assistant").length;
+  const brief = `<div class="subagent-brief"><div class="tool-label">${escapeHtml(t("subagentBrief"))}</div><div class="md">${renderMarkdown(rec.messages[0]?.content ?? "")}</div></div>`;
+  const body = log.map((m, i) => messageHtml(m, log[i + 1], true)).join("");
+  // (La carte d'approbation est dessinée avant que la demande soit enregistrée dans l'exécution.)
+  const waiting = status === "waiting" || (isActive(status) && log.some((m) => m.toolCalls?.some((x) => x.status === "pending")));
+  const report =
+    !isActive(status) && rec.report
+      ? `<details class="subagent-report" data-key="report:${id}"><summary>${escapeHtml(t("subagentReport"))}</summary><div class="md">${renderMarkdown(rec.report)}</div></details>`
+      : "";
+  return `<div class="tool subagent" data-tc="${escapeHtml(tc.id)}" data-subagent="${id}">
+    ${subagentHeadHtml(rec)}
+    <div class="subagent-activity" data-sub-activity>${escapeHtml(subagentActivity(rec))}</div>
+    <details class="subagent-log" data-key="log:${id}"${waiting ? " open data-keep-open" : ""}><summary>${escapeHtml(t("subagentTranscript", { n: steps }))}</summary>${brief}${body}</details>
+    ${report}
+  </div>`;
+}
+
+/**
+ * Mise à jour d'un sous-agent pendant qu'il travaille : seuls ses messages modifiés (ou nouveaux)
+ * sont redessinés dans sa carte, une fois par frame. Le reste du tour de l'agent principal —
+ * cartes voisines, boutons d'approbation et d'arrêt, déroulé déplié et son défilement — reste en
+ * place : un clic n'est jamais perdu parce que l'élément a été remplacé entre l'appui et le relâché.
+ */
+const subDirty = new Map<string, { host: Message; rec: SubagentRec; msgs: Set<Message> }>();
+let subRaf = false;
+export function rerenderSubagent(host: Message, rec: SubagentRec, msg?: Message, force = false) {
+  const entry = subDirty.get(rec.id) ?? { host, rec, msgs: new Set<Message>() };
+  if (msg) entry.msgs.add(msg);
+  subDirty.set(rec.id, entry);
+  if (force) return drawSubagents();
+  if (!subRaf) {
+    subRaf = true;
+    requestAnimationFrame(drawSubagents);
+  }
+}
+
+function drawSubagents() {
+  subRaf = false;
+  const c = state.current;
+  const stick = nearBottom();
+  for (const { host, rec, msgs } of subDirty.values()) {
+    if (!c || !c.messages.includes(host)) continue;
+    const card = el.messages.querySelector<HTMLElement>(`.subagent[data-subagent="${CSS.escape(rec.id)}"]`);
+    const log = card?.querySelector<HTMLDetailsElement>(":scope > .subagent-log");
+    if (!card || !log) {
+      // Carte pas encore dessinée : le message entier.
+      rerenderMessage(host, true);
+      continue;
+    }
+    const items = rec.messages.slice(1);
+    let prev: Element | null = log.querySelector(":scope > .subagent-brief");
+    items.forEach((m, i) => {
+      const node = log.querySelector(`:scope > .msg[data-id="${CSS.escape(String(m.id))}"]`);
+      if (!node) {
+        (prev ?? log.lastElementChild)?.insertAdjacentHTML("afterend", messageHtml(m, items[i + 1], true));
+      } else if (msgs.has(m)) {
+        const open = detailsState(node);
+        node.outerHTML = messageHtml(m, items[i + 1], true);
+        const fresh = log.querySelector(`:scope > .msg[data-id="${CSS.escape(String(m.id))}"]`);
+        if (fresh) restoreDetails(fresh, open);
+      }
+      prev = log.querySelector(`:scope > .msg[data-id="${CSS.escape(String(m.id))}"]`) ?? prev;
+    });
+    const summary = log.querySelector(":scope > summary");
+    if (summary) summary.textContent = t("subagentTranscript", { n: items.filter((m) => m.role === "assistant").length });
+    // Approbation demandée : le déroulé s'ouvre sur sa carte.
+    if (items.some((m) => m.toolCalls?.some((x) => x.status === "pending"))) log.open = true;
+    refreshSubagentCard(card, rec);
+  }
+  subDirty.clear();
+  if (stick) scrollBottom();
+}
+
+/** Statut et étape en cours d'une carte de sous-agent (l'en-tête n'est refait que s'il change). */
+function refreshSubagentCard(card: HTMLElement, rec: SubagentRec) {
+  const head = card.querySelector<HTMLElement>(".subagent-head");
+  if (head && head.dataset.status !== subagentStatus(rec)) head.outerHTML = subagentHeadHtml(rec);
+  const act = card.querySelector<HTMLElement>("[data-sub-activity]");
+  if (act) act.textContent = subagentActivity(rec);
+}
+
+/** Rafraîchit les cartes de sous-agents (statut, étape en cours) sans redessiner les messages. */
+function refreshSubagents() {
+  const c = state.current;
+  if (!c) return;
+  el.messages.querySelectorAll<HTMLElement>(".subagent[data-subagent]").forEach((card) => {
+    const rec = findSubagent(c, card.dataset.subagent!);
+    if (rec) refreshSubagentCard(card, rec);
+  });
+}
+window.addEventListener("venice:runs", refreshSubagents);
+
+/** Sous-agent d'une conversation, par identifiant. */
+function findSubagent(c: Conversation, id: string): SubagentRec | undefined {
+  for (const m of c.messages) for (const tc of m.toolCalls ?? []) if (tc.subagent?.id === id) return tc.subagent;
+  return undefined;
 }
 
 /** Appels de source « ^1^ » ou « ^1,2^ » de la recherche Venice → liens vers les sources. */
@@ -285,7 +426,11 @@ export function renderConversation() {
     html += messageHtml(m, c.messages[i + 1]);
   });
   if (c.messages[c.messages.length - 1]?.taskId) html += "</section>";
+  // Cartes de sous-agents dépliées : elles le restent (même conversation seulement).
+  const open = el.messages.dataset.conv === c.id ? detailsState(el.messages) : null;
   el.messages.innerHTML = `<div class="thread">${html}${divider(c.messages.length)}</div>`;
+  el.messages.dataset.conv = c.id;
+  if (open) restoreDetails(el.messages, open, false);
   markSelectedTask();
   scrollBottom();
 }
@@ -344,6 +489,28 @@ function refreshTaskHeads() {
 }
 window.addEventListener("venice:runs", refreshTaskHeads);
 
+/**
+ * État ouvert/fermé des blocs repliables d'un nœud, pour le garder après un re-rendu : par clé
+ * (`data-key`, cartes de sous-agents, dont le contenu varie) sinon par position.
+ */
+function detailsState(root: ParentNode) {
+  const keyed = new Map<string, boolean>();
+  const plain: boolean[] = [];
+  root.querySelectorAll<HTMLDetailsElement>("details").forEach((d) => (d.dataset.key ? keyed.set(d.dataset.key, d.open) : plain.push(d.open)));
+  return { keyed, plain };
+}
+
+function restoreDetails(root: ParentNode, { keyed, plain }: ReturnType<typeof detailsState>, byPosition = true) {
+  let i = 0;
+  root.querySelectorAll<HTMLDetailsElement>("details").forEach((d) => {
+    const key = d.dataset.key;
+    if (!key) {
+      const v = plain[i++];
+      if (byPosition && v !== undefined) d.open = v;
+    } else if (keyed.has(key) && !d.hasAttribute("data-keep-open")) d.open = keyed.get(key)!;
+  });
+}
+
 /** Re-rendu d'un seul message, limité à une fois par frame pendant le streaming. */
 const dirty = new Set<Message>();
 let rafPending = false;
@@ -375,12 +542,10 @@ export function rerenderMessage(m: Message, force = false) {
         if (prevNode) prevNode.outerHTML = messageHtml(prev, msg);
         continue;
       }
-      const openDetails = [...node.querySelectorAll("details")].map((d) => d.open);
+      const open = detailsState(node);
       node.outerHTML = messageHtml(msg, c.messages[idx + 1]);
       const fresh = el.messages.querySelector(`.msg[data-id="${CSS.escape(String(msg.id))}"]`);
-      fresh?.querySelectorAll("details").forEach((d, i) => {
-        if (openDetails[i] !== undefined) d.open = openDetails[i];
-      });
+      if (fresh) restoreDetails(fresh, open);
     }
     dirty.clear();
     if (stick) scrollBottom();
@@ -396,7 +561,16 @@ el.messages.addEventListener("click", async (ev) => {
   const target = ev.target as HTMLElement;
   // Plusieurs tâches en cours : cliquer dans un bloc (ou dans le fil principal) le fait suivre.
   const conv = state.current;
+  // Carte de sous-agent : c'est lui qui est visé (arrêt, approbations, sélection).
+  const subId = target.closest<HTMLElement>("[data-subagent]")?.dataset.subagent;
+  if (subId && conv && target.closest("[data-subagent-stop]")) {
+    const run = runOfTask(conv.id, subId);
+    if (run) stopRun(run);
+    return;
+  }
   if (conv && runsOf(conv.id).length > 1 && target.closest(".msg, .task-block-head")) {
+    // (Un clic dans une carte de sous-agent suit son agent principal : Échap arrête tout l'ensemble,
+    // le sous-agent seul s'arrête avec le bouton de sa carte.)
     const run = runOfTask(conv.id, target.closest<HTMLElement>(".task-block")?.dataset.task);
     if (run && run !== runFor(conv.id)) {
       state.selectedRun.set(conv.id, run.id);
@@ -440,8 +614,13 @@ el.messages.addEventListener("click", async (ev) => {
     const id = approve.closest<HTMLElement>("[data-tc]")?.dataset.tc;
     // Approbation de l'exécution du bloc cliqué : deux tâches peuvent avoir le même identifiant
     // d'appel (fournisseurs qui numérotent call_0…), il ne faut pas résoudre celle de l'autre.
-    const owner = state.current ? runOfTask(state.current.id, approve.closest<HTMLElement>(".task-block")?.dataset.task) : undefined;
-    const resolve = id && (owner ? owner.approvals.get(id) : state.approvals.get(id));
+    const owner = state.current
+      ? subId
+        ? runOfTask(state.current.id, subId)
+        : runOfTask(state.current.id, approve.closest<HTMLElement>(".task-block")?.dataset.task)
+      : undefined;
+    // (Sous-agent terminé : plus rien à résoudre, surtout pas l'appel homonyme d'une autre exécution.)
+    const resolve = id && (owner ? owner.approvals.get(id) : subId ? undefined : state.approvals.get(id));
     if (resolve) resolve(approve.dataset.approve as "allow" | "always" | "deny");
     return;
   }

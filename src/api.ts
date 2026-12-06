@@ -234,6 +234,27 @@ export interface ToolCallRec {
   diff?: string;
   /** Chemin absolu hors du dossier de projet (accès système). */
   outside?: string;
+  /** Appel `delegate` : le sous-agent lancé, avec son déroulé. */
+  subagent?: SubagentRec;
+}
+
+/**
+ * Sous-agent lancé par l'outil `delegate` d'un agent principal. Son déroulé reste dans l'appel
+ * d'outil (hors du fil de la conversation) : l'agent principal ne reçoit que le rapport final.
+ */
+export interface SubagentRec {
+  id: string;
+  /** Titre court donné par l'agent principal. */
+  title: string;
+  /** Statut enregistré ; celui d'une exécution en cours fait foi tant qu'elle tourne. */
+  status: TaskStatus | "queued";
+  model: string;
+  startedAt: number;
+  endedAt?: number;
+  /** Fil propre du sous-agent : la consigne (premier message), puis ses tours. */
+  messages: Message[];
+  /** Rapport final (dernière réponse) transmis à l'agent principal. */
+  report?: string;
 }
 
 export interface Message {
@@ -291,7 +312,7 @@ export interface Task {
   fromIndex: number;
   /** Bilan produit à la fin (synthèse consultable par les autres tâches). */
   summary?: string;
-  /** Réservé : délégation (un agent lance des sous-agents). */
+  /** Réservé (non utilisé) : les sous-agents sont enregistrés dans l'appel `delegate`, cf. `SubagentRec`. */
   parentTaskId?: string;
 }
 

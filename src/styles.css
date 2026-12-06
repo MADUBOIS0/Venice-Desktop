@@ -981,3 +981,20 @@ table.usage th { color: var(--muted); font-weight: 500; }
 .task-block-head[data-status="stopped"] .task-dot,
 .task-block-head[data-status="error"] .task-dot { background: transparent; border: 2px solid var(--muted); animation: none; border-radius: 2px; }
 .task-block-head[data-status="error"] .task-block-status { color: #d73a49; }
+
+/* Sous-agents : carte dans le tour de l'agent principal (déroulé repliable, rapport). */
+.tool.subagent { overflow: visible; }
+.subagent-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; min-width: 0; font-size: 13px; }
+.subagent-head > svg { width: 15px; height: 15px; flex: none; color: var(--accent); fill: none; stroke: currentColor; stroke-width: 1.8; }
+.subagent-head .subagent-label { text-transform: uppercase; letter-spacing: .04em; font-weight: 600; font-size: 11px; color: var(--muted); }
+.subagent-head .subagent-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.subagent-head .subagent-status { margin-left: auto; white-space: nowrap; font-size: 12px; color: var(--muted); }
+.subagent-head[data-status="waiting"] .subagent-status { color: #d29922; }
+.subagent-head[data-status="error"] .subagent-status { color: #d73a49; }
+.subagent-activity { padding: 0 12px 6px 35px; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-activity:empty { display: none; }
+.subagent > details { border-top: 1px solid var(--border); padding: 6px 12px; }
+.subagent > details > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.subagent-log[open] { max-height: 480px; overflow: auto; }
+.subagent-brief { margin: 8px 0; padding: 8px 10px; border-radius: 8px; background: var(--bg); font-size: 13px; }
+.msg.assistant.nested { margin: 8px 0; font-size: 13.5px; }

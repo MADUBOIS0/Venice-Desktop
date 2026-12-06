@@ -152,10 +152,15 @@ export function closeTasksPanel(): boolean {
 async function openRun(run: RunState, waiting: boolean) {
   toggleTasksPanel(false);
   // La tâche ouverte devient la tâche suivie (barre d'activité, Échap).
-  state.selectedRun.set(run.convId, run.id);
+  // (Sous-agent : on suit son agent principal ; la carte du sous-agent est amenée à l'écran.)
+  state.selectedRun.set(run.convId, (run.sub?.parent ?? run).id);
   if (state.current?.id !== run.convId) await openConversation(run.convId);
   else window.dispatchEvent(new Event("venice:runs"));
-  const block = run.taskId ? document.querySelector(`.task-block[data-task="${CSS.escape(run.taskId)}"]`) : null;
+  const block = run.sub
+    ? document.querySelector(`[data-subagent="${CSS.escape(run.sub.rec.id)}"]`)
+    : run.taskId
+      ? document.querySelector(`.task-block[data-task="${CSS.escape(run.taskId)}"]`)
+      : null;
   // Les cartes d'approbation sont rendues dans le fil : on amène la première (de la tâche) à l'écran.
   const pending = (block ?? document).querySelector(".tool.pending");
   if (waiting && pending) pending.scrollIntoView({ block: "center" });
