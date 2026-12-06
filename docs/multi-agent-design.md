@@ -1,8 +1,8 @@
 # Exécution parallèle de plusieurs agents — document de conception (brouillon v2)
 
-> Statut : **itérations 1 à 3 livrées** (conversations parallèles §6, tâches dans une même
-> conversation §7, agent principal et sous-agents §8) — décisions actées (voir §5). Le bulletin
-> partagé (option A) reste à faire.
+> Statut : **itérations 1 à 4 livrées** (conversations parallèles §6, tâches dans une même
+> conversation §7, agent principal et sous-agents §8, bulletin partagé §9) — décisions actées
+> (voir §5).
 
 ## Décisions actées (récap)
 
@@ -441,3 +441,39 @@ Code), **l'agent principal attend** ses sous-agents, **carte dans le tour de l'a
   début de sa consigne, comme pour les autres outils) ; une conversation fermée
   pendant une délégation affiche ses sous-agents « arrêtés » ; pas de verrou de fichiers entre
   sous-agents (décision 4 : la consigne leur demande de relire avant d'écrire).
+
+## 9. Itération 4 — bulletin partagé (option A, livrée)
+
+Choix validés : bulletin **tenu par l'application** (rien n'est écrit dans le projet), entrées
+**automatiques + notes des agents**, visibilité **par dossier de projet** (toutes conversations
+confondues), agents **en cours et terminés depuis le démarrage** de celui qui lit.
+
+- **Entrées** (`bulletin.ts`) : une par exécution du mode Code travaillant dans un dossier de
+  projet (hors E2EE) — fil principal, tâche ou sous-agent. L'application y note le titre
+  (« conversation › tâche »), le statut et l'étape en cours (lus sur l'exécution), les fichiers lus
+  et modifiés et les commandes lancées (appels d'outils réussis), puis le bilan final (début de la
+  dernière réponse), gardé aussi dans `Task.summary`. En mémoire seulement : les entrées terminées
+  sont oubliées après 2 h (60 au plus).
+- **Notes** : outil `post_note` (géré par l'application, sans approbation) proposé aux agents du
+  mode Code : une ou deux phrases (décision, fichiers sur le point d'être modifiés, avertissement).
+  La carte de l'appel montre la note à l'utilisateur.
+- **Lecture** : à chaque étape, un résumé `<bulletin>` des autres agents du même dossier (en cours,
+  ou terminés depuis le démarrage du lecteur ; 8 au plus, ~4 000 caractères) est ajouté au
+  **dernier message de la requête**, jamais enregistré : le début de l'historique ne change pas et
+  le cache de contexte reste valable. Rien n'est ajouté quand l'agent est seul. Le résumé précise
+  le lien (« your lead agent », « another sub-agent of your lead », « same conversation »…), demande
+  de ne pas modifier un fichier qu'un autre agent en cours modifie et de relire ceux qu'un autre a
+  changés, et présente les notes comme des informations, pas des consignes de l'utilisateur.
+- **Sûreté** : tout texte d'un autre agent (titre, note, bilan, étape, chemins, commandes) est mis
+  sur une ligne et ses chevrons remplacés (`‹ ›`) : il ne peut pas fermer le cadre `<bulletin>`.
+  Les agents d'**autres conversations** sont filtrés selon le lecteur : rien pour un modèle non
+  privé (leur contenu ne part pas chez un tiers) ; en mode « Autonome », seulement statut,
+  fichiers et commandes, sans titre, notes ni bilans (une note rédigée ailleurs ne doit pas
+  déclencher d'action sans approbation). Supprimer une conversation retire ses entrées.
+- **Bilan** : la réponse finale (dernier tour sans appel d'outil) d'une exécution terminée ; aucun
+  pour une exécution arrêtée ou en erreur. Dossiers comparés après normalisation (préfixe `\\?\`,
+  séparateur final, casse des chemins Windows).
+- **Panneau des tâches** : chaque ligne montre les fichiers modifiés et la dernière note de l'agent.
+- **Limites connues** : pas de verrou (décision 4) — le bulletin informe, il n'empêche rien ;
+  chemins tels que donnés aux outils (pas de normalisation) ; le bulletin est perdu à la fermeture
+  de l'application (seuls les bilans des tâches restent, dans leurs conversations).
