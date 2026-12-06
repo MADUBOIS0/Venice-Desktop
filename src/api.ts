@@ -284,7 +284,10 @@ export interface Task {
   status: TaskStatus;
   createdAt: number;
   updatedAt: number;
-  /** Premier message de la conversation appartenant à cette tâche (contexte partagé = ce qui précède). */
+  /**
+   * Indice de la question de départ à la création (indicatif : les insertions des autres
+   * tâches le décalent ; l'appartenance fait foi via `Message.taskId`).
+   */
   fromIndex: number;
   /** Bilan produit à la fin (synthèse consultable par les autres tâches). */
   summary?: string;

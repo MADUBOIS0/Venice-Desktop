@@ -294,9 +294,11 @@ export function renderConversation() {
 function taskStatus(c: Conversation, taskId: string): string {
   const run = runOfTask(c.id, taskId);
   if (run) return run.approvals.size ? "waiting" : run.queued ? "queued" : "running";
-  const s = c.tasks?.find((x) => x.id === taskId)?.status ?? "done";
+  const s: string = c.tasks?.find((x) => x.id === taskId)?.status ?? "done";
   // Exécution interrompue (application fermée) : jamais « en cours » sans exécution.
-  return s === "running" || s === "waiting" ? "stopped" : s;
+  if (s === "running" || s === "waiting") return "stopped";
+  // Valeur lue sur le disque (sauvegarde importée…) : seules les valeurs connues passent.
+  return s === "stopped" || s === "error" ? s : "done";
 }
 
 const TASK_STATUS_KEY: Record<string, string> = {
@@ -436,7 +438,10 @@ el.messages.addEventListener("click", async (ev) => {
   const approve = target.closest<HTMLElement>("[data-approve]");
   if (approve) {
     const id = approve.closest<HTMLElement>("[data-tc]")?.dataset.tc;
-    const resolve = id && state.approvals.get(id);
+    // Approbation de l'exécution du bloc cliqué : deux tâches peuvent avoir le même identifiant
+    // d'appel (fournisseurs qui numérotent call_0…), il ne faut pas résoudre celle de l'autre.
+    const owner = state.current ? runOfTask(state.current.id, approve.closest<HTMLElement>(".task-block")?.dataset.task) : undefined;
+    const resolve = id && (owner ? owner.approvals.get(id) : state.approvals.get(id));
     if (resolve) resolve(approve.dataset.approve as "allow" | "always" | "deny");
     return;
   }

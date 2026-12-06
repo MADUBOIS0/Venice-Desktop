@@ -72,6 +72,8 @@ export interface Activity {
 /** Bilan du dernier tour de l'agent, affiché tant que rien d'autre ne se passe. */
 export interface RunOutcome {
   convId: string;
+  /** Tâche de l'exécution terminée : « Continuer » la relance (et non le fil principal). */
+  taskId?: string;
   kind: "done" | "stopped" | "error" | "limit" | "denied" | "truncated";
   /** Recalculé à chaque affichage : suit la langue de l'interface. */
   text: () => string;
@@ -108,6 +110,10 @@ export interface RunState {
   lastRun: RunOutcome | null;
   /** En file d'attente : le nombre maximal d'exécutions simultanées est atteint. */
   queued?: boolean;
+  /** Modèle figé au démarrage (une tâche lancée ensuite avec un autre modèle ne le change pas). */
+  model: string;
+  /** Exécution interne (compaction manuelle) : ne transforme pas l'envoi suivant en tâche. */
+  internal?: boolean;
   /** Messages produits par cette exécution (question de départ comprise). */
   own: Set<string>;
   /**
@@ -153,6 +159,7 @@ export const newRun = (convId: string, taskId?: string): RunState => {
     activity: null,
     approvals: new Map(),
     lastRun: null,
+    model: "",
     own: new Set(),
     context: new Set(),
   };
@@ -266,21 +273,27 @@ function platformFor(conv: Conversation): Platform {
 /** Seuil au-delà duquel seuls des extraits sont joints (knowledge::FULL_CONTEXT_CHARS). */
 export const FULL_PROJECT_CHARS = 60_000;
 
-function projectFilesFor(conv: Conversation): string | undefined {
+/**
+ * Clé des extraits de projet préparés : la conversation, ou `conv:tâche` pour une tâche
+ * parallèle (chaque tâche a sa propre question, donc ses propres extraits).
+ */
+export const projectKey = (convId: string, taskId?: string) => (taskId ? `${convId}:${taskId}` : convId);
+
+function projectFilesFor(conv: Conversation, key = conv.id): string | undefined {
   const p = findProject(conv.projectId);
   if (!p) return undefined;
-  const ctx = state.projectCtx.get(conv.id);
+  const ctx = state.projectCtx.get(key);
   if (ctx) return ctx.text;
   // Pas encore préparé (estimation du contexte) : un gros projet n'est jamais joint en entier.
   return projectChars(p) > FULL_PROJECT_CHARS ? t("projectPromptExcerpts") : undefined;
 }
 
 /** Invite système complète : consignes du dossier (AGENTS.md…) et projet inclus. */
-export const sysPrompt = (conv: Conversation) =>
+export const sysPrompt = (conv: Conversation, key = conv.id) =>
   systemPrompt(conv, state.settings, platformFor(conv), {
     instructions: conv.kind === "code" && conv.workspace ? state.instructions.get(conv.workspace) : undefined,
     project: findProject(conv.projectId),
-    projectFiles: projectFilesFor(conv),
+    projectFiles: projectFilesFor(conv, key),
     nativeSearch: state.platform.nativeSearch,
   });
 
@@ -320,12 +333,12 @@ export const opts = () => {
   };
 };
 
-export const toolCtx = (c: Conversation): ToolContext => ({
+export const toolCtx = (c: Conversation, key = c.id): ToolContext => ({
   workspace: c.kind === "code" ? c.workspace : undefined,
   web: !!c.webSearch,
   mcp: c.mcp !== false,
   system: c.kind === "code" && !!c.systemAccess,
-  project: c.projectId && state.projectCtx.get(c.id)?.mode === "excerpts" ? c.projectId : undefined,
+  project: c.projectId && state.projectCtx.get(key)?.mode === "excerpts" ? c.projectId : undefined,
 });
 
 export const maxContext = (model: string) => state.models.find((m) => m.id === model)?.maxContextLength ?? null;

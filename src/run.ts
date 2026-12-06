@@ -6,7 +6,7 @@ import { escapeHtml } from "./markdown";
 import { workspaceLabel } from "./ssh-ui";
 import { scheduleGitRefresh } from "./git-ui";
 import { findProject } from "./projects-ui";
-import { activeRuns, el, errMsg, maxContext, modelInfo, newRun, opts, runFor, runOfTask, runsOf, shown, state, sysPrompt, toolCtx, uid, type Activity, type RunOutcome, type RunState } from "./state";
+import { activeRuns, el, errMsg, maxContext, modelInfo, newRun, opts, projectKey, runFor, runOfTask, runsOf, shown, state, sysPrompt, toolCtx, uid, type Activity, type RunOutcome, type RunState } from "./state";
 import { autoGrow, autoModel, modelsOf, modelTitle, toast } from "./ui";
 import { refreshConvs, renderSidebar } from "./sidebar";
 import { loadInstructions, renderChrome, toggleWsMenu, updateComposerState } from "./chrome";
@@ -42,7 +42,8 @@ export async function saveCurrent() {
   if (state.current) await saveConv(state.current);
 }
 
-export async function send() {
+/** Envoie le message du composeur. `continueTask` : relance cette tâche (bouton « Continuer »). */
+export async function send(continueTask?: string) {
   const text = el.input.value.trim();
   const { images, files } = state.pending;
   // Composeur vide pendant une exécution : le bouton sert à l'arrêter (tâche sélectionnée).
@@ -107,7 +108,9 @@ export async function send() {
     };
   }
   // Conversation déjà en cours d'exécution : la question démarre une tâche parallèle.
-  const taskId = runsOf(state.current.id).length ? startTask(state.current, text || files[0]?.name || "") : undefined;
+  const busyConv = runsOf(state.current.id).some((r) => !r.internal);
+  const resumed = typeof continueTask === "string" && state.current.tasks?.some((x) => x.id === continueTask) ? continueTask : undefined;
+  const taskId = busyConv ? startTask(state.current, text || files[0]?.name || "") : resumed;
   state.current.messages.push({
     id: uid(),
     role: "user",
@@ -207,6 +210,15 @@ function apiView(conv: Conversation, run: RunState, exclude?: Message): Conversa
   const compaction = conv.compaction && { ...conv.compaction, upto: conv.messages.slice(0, conv.compaction.upto).filter(keep).length };
   return { ...conv, messages, compaction };
 }
+
+/** Extraits de projet propres à l'exécution (une tâche a sa propre question). */
+const pkey = (run: RunState) => projectKey(run.convId, run.taskId);
+
+/**
+ * Clé de cache du contexte Venice : stable d'un tour à l'autre pour le fil principal, propre à
+ * chaque tâche (préfixes différents).
+ */
+const cacheKeyOf = (conv: Conversation, run: RunState) => (run.taskId ? `${conv.id}:${run.taskId}` : conv.id);
 
 /** Libellé d'une exécution : la tâche, sinon la conversation. */
 export function runTitle(run: RunState, conv?: Conversation): string {
@@ -337,7 +349,7 @@ onLangChange(renderActivity);
 el.activity.addEventListener("click", (e) => {
   if (!(e.target as HTMLElement).closest("[data-continue]") || state.busy) return;
   el.input.value = t("continueDot");
-  send();
+  send(state.lastRun?.taskId);
 });
 
 
@@ -382,6 +394,8 @@ el.ctxMeter.addEventListener("click", async () => {
   const c = state.current;
   if (!c || runsOf(c.id).length || !c.messages.length) return;
   const run = newRun(c.id);
+  run.internal = true;
+  run.model = c.model;
   run.busy = { requestId: "", msgId: "", stopped: false };
   run.activity = { phase: "", since: Date.now(), runStart: Date.now(), step: 0, maxSteps: 0 };
   updateComposerState();
@@ -416,21 +430,22 @@ function recordUsage(conv: Conversation, model: string, u: Usage, extra: boolean
 async function compact(conv: Conversation, run: RunState) {
   setActivity(run, t("compactingContext"), t("compactionDetail"));
   const upto = conv.messages.length;
-  const messages: ApiMessage[] = toApiMessages(conv, sysPrompt(conv));
+  const messages: ApiMessage[] = toApiMessages(conv, sysPrompt(conv, pkey(run)));
   if (messages[messages.length - 1]?.role === "tool") messages.push({ role: "assistant", content: "(Pause.)" });
   messages.push({ role: "user", content: COMPACT_PROMPT() });
   let summary = "";
   let failed = "";
   // Les définitions d'outils accompagnent l'historique (qui contient des appels), mais sans appel possible.
-  const tools = await api.toolDefinitions(toolCtx(conv)).catch(() => []);
+  const tools = await api.toolDefinitions(toolCtx(conv, pkey(run))).catch(() => []);
   const requestId = uid();
   if (run.busy) run.busy.requestId = requestId;
+  const model = run.model || conv.model;
   await api.chat(
     requestId,
-    { model: conv.model, messages, temperature: 0.2, maxTokens: 4000, tools: tools.map((t) => t.definition), toolChoice: "none" },
+    { model, messages, temperature: 0.2, maxTokens: 4000, tools: tools.map((t) => t.definition), toolChoice: "none" },
     (ev) => {
       if (ev.type === "delta") summary += ev.text;
-      else if (ev.type === "usage") recordUsage(conv, conv.model, usageOf(ev), true);
+      else if (ev.type === "usage") recordUsage(conv, model, usageOf(ev), true);
       else if (ev.type === "retry") setActivity(run, t("compactionRetry"), ev.reason, { until: Date.now() + ev.delaySecs * 1000 });
       else if (ev.type === "done" && ev.cancelled) failed = t("cancelledWord");
     },
@@ -440,12 +455,15 @@ async function compact(conv: Conversation, run: RunState) {
   await saveConv(conv);
 }
 
-const shouldCompact = (conv: Conversation) => {
+const shouldCompact = (conv: Conversation, run: RunState) => {
   const pctLimit = state.settings.autoCompactPercent;
-  const max = maxContext(conv.model);
+  const max = maxContext(run.model);
   if (!pctLimit || !max || conv.messages.length < 4) return false;
   // Plusieurs tâches en cours : pas de compaction (leurs blocs sont inachevés).
   if (runsOf(conv.id).length > 1) return false;
+  // Le bloc de l'exécution doit finir le fil : sinon ses prochains messages, insérés avant les
+  // blocs suivants, tomberaient dans la partie résumée et l'agent ne verrait plus son travail.
+  if (lastOwn(conv, run) !== conv.messages[conv.messages.length - 1]) return false;
   if (conv.compaction && conv.compaction.upto >= conv.messages.length - 1) return false;
   const ctx = contextTokens(conv, () => toApiMessages(conv, sysPrompt(conv)));
   return ctx.tokens >= (max * pctLimit) / 100;
@@ -457,15 +475,16 @@ const shouldCompact = (conv: Conversation) => {
 async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools: Awaited<ReturnType<typeof api.toolDefinitions>>): Promise<boolean> {
   const requestId = uid();
   if (run.busy) Object.assign(run.busy, { requestId, msgId: msg.id });
-  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv));
-  const e2ee = !!modelInfo(conv.model)?.e2ee;
-  setActivity(run, e2ee ? t("verifyingEnclave") : t("sendingRequest"), conv.model);
+  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv, pkey(run)));
+  // Modèle figé au démarrage : jamais changé en cours de route par une autre tâche (E2EE compris).
+  const e2ee = !!modelInfo(run.model)?.e2ee;
+  setActivity(run, e2ee ? t("verifyingEnclave") : t("sendingRequest"), run.model);
   let ok = true;
   try {
     await api.chat(
       requestId,
       {
-        model: conv.model,
+        model: run.model,
         messages,
         temperature: state.settings.temperature,
         maxTokens: state.settings.maxTokens,
@@ -475,7 +494,7 @@ async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools
         e2ee,
         reasoningEffort: conv.reasoningEffort || null,
         characterSlug: conv.kind === "chat" ? (conv.character?.slug ?? null) : null,
-        cacheKey: `${conv.id}:${run.id}`,
+        cacheKey: cacheKeyOf(conv, run),
       },
       (ev) => {
         switch (ev.type) {
@@ -497,7 +516,7 @@ async function streamTurn(conv: Conversation, run: RunState, msg: Message, tools
             break;
           case "usage":
             msg.usage = usageOf(ev);
-            recordUsage(conv, conv.model, msg.usage, false);
+            recordUsage(conv, run.model, msg.usage, false);
             break;
           case "toolCalls":
             msg.toolCalls = ev.calls.map((c) => ({ ...c, status: "queued" as const }));
@@ -544,7 +563,7 @@ async function streamCompare(conv: Conversation, run: RunState, msg: Message, mo
   if (run.busy && !run.busy.extra) run.busy.extra = [requestId];
   const cmp: NonNullable<Message["compare"]> = { model, content: "" };
   msg.compare = cmp;
-  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv));
+  const messages = toApiMessages(apiView(conv, run, msg), sysPrompt(conv, pkey(run)));
   try {
     await api.chat(
       requestId,
@@ -557,7 +576,7 @@ async function streamCompare(conv: Conversation, run: RunState, msg: Message, mo
         webSearch: !!conv.webSearch && !modelInfo(model)?.e2ee,
         e2ee: !!modelInfo(model)?.e2ee,
         characterSlug: conv.character?.slug ?? null,
-        cacheKey: `${conv.id}:${run.id}:compare`,
+        cacheKey: `${cacheKeyOf(conv, run)}:compare`,
       },
       (ev) => {
         if (ev.type === "delta") cmp.content += ev.text;
@@ -592,7 +611,7 @@ function waitApproval(run: RunState, tc: ToolCallRec): Promise<"allow" | "always
 
 /** Exécute les appels d'outils d'un message. Renvoie "ok", "denied" ou "stopped". */
 async function runToolCalls(conv: Conversation, run: RunState, msg: Message): Promise<"ok" | "denied" | "stopped"> {
-  const ctx = toolCtx(conv);
+  const ctx = toolCtx(conv, pkey(run));
   const calls = msg.toolCalls ?? [];
   for (let i = 0; i < calls.length; i++) {
     const tc = calls[i];
@@ -693,6 +712,7 @@ export async function runAgent() {
   if (runOfTask(conv.id, conv.messages[conv.messages.length - 1]?.taskId)) return;
   const run = startRun(conv);
   conv.model = state.selectedModel;
+  run.model = conv.model;
   const maxSteps = conv.kind === "code" ? Math.max(5, state.settings.maxSteps || 100) : MAX_CHAT_STEPS;
   const runStart = Date.now();
   run.busy = { requestId: "", msgId: "", stopped: false };
@@ -732,9 +752,9 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
     setActivity(run, t("searchingProjectFiles"));
     try {
       // Modèle E2EE : pas de recherche sémantique (la question partirait en clair).
-      state.projectCtx.set(conv.id, await api.projectContext(conv.projectId, question, !!modelInfo(conv.model)?.e2ee));
+      state.projectCtx.set(pkey(run), await api.projectContext(conv.projectId, question, !!modelInfo(run.model)?.e2ee));
     } catch {
-      state.projectCtx.delete(conv.id);
+      state.projectCtx.delete(pkey(run));
     }
   }
   if (conv.kind === "code" && conv.workspace) {
@@ -745,7 +765,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
 
   let tools: Awaited<ReturnType<typeof api.toolDefinitions>> = [];
   try {
-    tools = await api.toolDefinitions(toolCtx(conv));
+    tools = await api.toolDefinitions(toolCtx(conv, pkey(run)));
     for (const t of tools) state.risks.set(t.definition.function.name, t.risk);
   } catch (e) {
     toast(`${t("toolsUnavailable")} ${errMsg(e)}`, true);
@@ -768,7 +788,7 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
       }
       steps = step;
       if (run.activity) run.activity.step = step;
-      if (shouldCompact(conv)) {
+      if (shouldCompact(conv, run)) {
         try {
           await compact(conv, run);
           if (shown(conv)) renderConversation();
@@ -776,12 +796,12 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
           toast(`${t("autoCompactFailed")} ${errMsg(e)}`, true);
         }
       }
-      const msg: Message = { id: uid(), role: "assistant", content: "", model: conv.model, createdAt: Date.now() };
+      const msg: Message = { id: uid(), role: "assistant", content: "", model: run.model, createdAt: Date.now() };
       place(conv, run, msg);
       if (run.busy) run.busy.msgId = msg.id;
       rerenderMessage(msg, true);
       // Comparaison : le second modèle répond à la même question, en parallèle (sans outils).
-      const cmp = step === 1 && conv.kind === "chat" && conv.compareModel && conv.compareModel !== conv.model ? streamCompare(conv, run, msg, conv.compareModel) : null;
+      const cmp = step === 1 && conv.kind === "chat" && conv.compareModel && conv.compareModel !== run.model ? streamCompare(conv, run, msg, conv.compareModel) : null;
       const ok = await streamTurn(conv, run, msg, tools);
       await cmp;
       if (!msg.content && !msg.reasoning && !msg.toolCalls?.length && !msg.error && !msg.cancelled) {
@@ -831,14 +851,17 @@ async function agentLoop(conv: Conversation, run: RunState, maxSteps: number, ru
       const base = outcome.text;
       outcome.text = () => `${base()} (${fmtDuration(elapsedMs)}, ${stepsText()})`;
     }
-    run.lastRun = { ...outcome, convId: conv.id };
+    run.lastRun = { ...outcome, convId: conv.id, taskId: run.taskId };
     run.busy = null;
     run.activity = null;
     for (const resolve of run.approvals.values()) resolve("deny");
     run.approvals.clear();
     setTaskStatus(conv, run, outcome.kind === "done" ? "done" : outcome.kind === "error" ? "error" : "stopped");
+    // Dernier message de l'exécution, et fin du fil (ses actions dépendaient de cette exécution).
     const last = lastOwn(conv, run);
     if (last) rerenderMessage(last, true);
+    const end = conv.messages[conv.messages.length - 1];
+    if (end && end !== last) rerenderMessage(end, true);
     updateComposerState();
     renderActivity();
     renderSidebar();
@@ -913,7 +936,7 @@ export async function runMediaJob(
       outcome = { kind: "error", text: () => `${t("failedWord")} ${error}`, canContinue: false };
     }
   }
-  run.lastRun = { ...outcome, convId: conv.id };
+  run.lastRun = { ...outcome, convId: conv.id, taskId: run.taskId };
   run.busy = null;
   run.activity = null;
   releaseSlot();

@@ -3,6 +3,7 @@ import { api, type TextFile } from "./api";
 import { escapeHtml, safeImageSrc } from "./markdown";
 import { $, el, errMsg, state } from "./state";
 import { icons, toast } from "./ui";
+import { updateComposerState } from "./chrome";
 import { t } from "./i18n";
 
 const MAX_TEXT_FILE = 512 * 1024;
@@ -15,6 +16,8 @@ const MEDIA_RE = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|webm|mp4|mov|mkv)$/i;
 
 export function renderAttachments() {
   const { images, files } = state.pending;
+  // Pièce jointe pendant une exécution : le bouton envoie une tâche au lieu d'arrêter.
+  if (state.settings) updateComposerState();
   el.attachments.innerHTML =
     images
       .map((raw, i) => {
